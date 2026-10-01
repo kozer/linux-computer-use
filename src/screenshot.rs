@@ -403,6 +403,16 @@ async fn capture_screenshot_raw_unrecorded() -> Result<RawScreenshotCapture> {
     if let Some(forced) = forced_backend()? {
         return forced.capture().await;
     }
+    if std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|desktop| desktop.split(':').any(|d| d.eq_ignore_ascii_case("niri")))
+    {
+        // niri 26.04's GNOME Screenshot shim allocates integer-scaled pixels
+        // while its render elements retain fractional scale. That image cannot
+        // be used as normalized pointer space. Capture actual output pixels.
+        return capture_with_grim().await.context(
+            "niri requires grim/wlr-screencopy for accurate screenshot coordinates; install grim",
+        );
+    }
 
     if let Some(config) = crate::pixelflux::PixelfluxConfig::from_env() {
         match capture_with_pixelflux(&config).await {
