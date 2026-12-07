@@ -226,7 +226,6 @@ pub enum ScreenshotCaptureStatus {
     Failed,
 }
 
-const SCREENSHOT_UNAVAILABLE_NIRI: &str = "No screenshot route was detected: niri capture requires grim. Install grim and ensure it can connect to the current Wayland session; do not substitute the fractionally mis-scaled GNOME Screenshot compatibility route.";
 const SCREENSHOT_UNAVAILABLE: &str = "No screenshot route was detected: GNOME Shell is absent, the XDG portal does not export org.freedesktop.portal.Screenshot, grim is not installed (it captures Sway, Hyprland, niri, river and labwc directly), this is not a native X11 session, and gnome-screenshot is not installed. get_app_state and screenshot return no image; element-aware actions from the accessibility tree still work.";
 const SCREENSHOT_UNVERIFIED: &str = "Screenshot routes were detected, but capture is unverified. Doctor does not take a screenshot or check screenshot consent. GNOME Shell can reject callers, and a portal may require consent for the caller's app ID. Call screenshot or get_app_state to verify capture.";
 const SCREENSHOT_MISSING_GNOME_FALLBACK: &str = "gnome-screenshot is not installed. On GNOME it provides a fallback when Shell or portal calls are denied; install it or inspect the desktop portal logs and screenshot permissions for the actual caller.";
@@ -246,11 +245,8 @@ impl ReadinessReport {
         self.warnings.retain(|warning| {
             warning != SCREENSHOT_UNVERIFIED && warning != SCREENSHOT_MISSING_GNOME_FALLBACK
         });
-        self.blockers.retain(|blocker| {
-            blocker != SCREENSHOT_UNAVAILABLE
-                && blocker != SCREENSHOT_UNAVAILABLE_NIRI
-                && blocker != SCREENSHOT_FAILED
-        });
+        self.blockers
+            .retain(|blocker| blocker != SCREENSHOT_UNAVAILABLE && blocker != SCREENSHOT_FAILED);
         if !succeeded {
             self.blockers.push(SCREENSHOT_FAILED.to_string());
         }
@@ -1058,16 +1054,6 @@ fn screenshot_backends(
     if input.pixelflux.ok {
         backends.push("pixelflux".to_string());
     }
-    if platform
-        .xdg_current_desktop
-        .as_deref()
-        .is_some_and(crate::screenshot::desktop_requires_grim)
-    {
-        if platform.grim.ok {
-            backends.push("grim".to_string());
-        }
-        return backends;
-    }
     if platform.dms_screenshot.ok {
         backends.push("dms".to_string());
     }
@@ -1151,11 +1137,7 @@ fn readiness_report_with_portal_keyboard(
             warnings.push(SCREENSHOT_MISSING_GNOME_FALLBACK.to_string());
         }
     } else {
-        blockers.push(if is_niri_platform(platform) {
-            SCREENSHOT_UNAVAILABLE_NIRI.to_string()
-        } else {
-            SCREENSHOT_UNAVAILABLE.to_string()
-        });
+        blockers.push(SCREENSHOT_UNAVAILABLE.to_string());
     }
 
     let recommended_next_step = if !can_build_accessibility_tree {
@@ -1179,12 +1161,8 @@ fn readiness_report_with_portal_keyboard(
             "Enable a keyboard-capable input backend: enable the XDG RemoteDesktop portal or install wtype on compatible Wayland compositors, install xdotool for X11, or start ydotoold with a socket accessible to this desktop user.".to_string()
         }
     } else if !screenshot_routes_detected {
-        if is_niri_platform(platform) {
-            "Enable a screenshot route: install grim and verify access to the current niri Wayland session.".to_string()
-        } else {
-            "Enable a screenshot route: install grim on Sway, Hyprland, niri, river or labwc, install an XDG desktop portal backend that implements Screenshot for this desktop, or install gnome-screenshot. Accessibility-tree actions work meanwhile."
-                .to_string()
-        }
+        "Enable a screenshot route: install grim on Sway, Hyprland, niri, river or labwc, install an XDG desktop portal backend that implements Screenshot for this desktop, or install gnome-screenshot. Accessibility-tree actions work meanwhile."
+            .to_string()
     } else {
         "AT-SPI tree support, window targeting, and a Linux input backend are available. Call screenshot or get_app_state to verify screenshot capture."
             .to_string()
@@ -2176,47 +2154,6 @@ pub(crate) mod tests {
             wtype: Check::fail("missing wtype"),
             pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         }
-    }
-
-    #[test]
-    fn niri_capture_requires_grim_even_when_gnome_and_portal_are_available() {
-        let mut platform = platform_report();
-        platform.xdg_current_desktop = Some("NIRI:Wayland".into());
-        let mut portals = portal_report(Check::ok("portal input"));
-        portals.screenshot = Check::ok("portal screenshot");
-        assert!(screenshot_backends(&platform, &portals, &input_report(false)).is_empty());
-        platform.grim = Check::ok("grim");
-        assert_eq!(
-            screenshot_backends(&platform, &portals, &input_report(false)),
-            ["grim"]
-        );
-    }
-
-    #[test]
-    fn umbriel_capture_lists_grim_like_niri() {
-        let mut platform = platform_report();
-        platform.xdg_current_desktop = Some("umbriel".into());
-        let portals = portal_report(Check::ok("portal input"));
-        assert!(screenshot_backends(&platform, &portals, &input_report(false)).is_empty());
-        platform.grim = Check::ok("grim");
-        assert_eq!(
-            screenshot_backends(&platform, &portals, &input_report(false)),
-            ["grim"]
-        );
-    }
-
-    #[test]
-    fn configured_pixelflux_precedes_grim_route() {
-        let mut platform = platform_report();
-        platform.xdg_current_desktop = Some("niri".into());
-        platform.grim = Check::ok("grim");
-        let portals = portal_report(Check::ok("portal input"));
-        let mut input = input_report(false);
-        input.pixelflux = Check::ok("pixelflux");
-        assert_eq!(
-            screenshot_backends(&platform, &portals, &input),
-            ["pixelflux", "grim"]
-        );
     }
 
     #[test]
