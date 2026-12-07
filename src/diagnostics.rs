@@ -138,7 +138,6 @@ pub struct PlatformReport {
     /// The DMS shell's `dms screenshot all` route, tried first on Umbriel
     /// sessions because their portal captures one output.
     pub dms_screenshot: Check,
-    pub grim: Check,
     /// Native X11 display for the root-window screenshot route. Fails on
     /// Wayland sessions, including XWayland, by design.
     pub x11_display: Check,
@@ -875,7 +874,6 @@ fn platform_report() -> PlatformReport {
         gnome_screenshot: command_check("gnome-screenshot", &["--version"]),
         grim: command_path_check("grim"),
         dms_screenshot: dms_screenshot_check(),
-        grim: command_path_check("grim"),
         x11_display: x11_display_check(),
     }
 }
@@ -2081,7 +2079,6 @@ pub(crate) mod tests {
             gnome_screenshot: Check::ok("gnome-screenshot 41.0"),
             grim: Check::fail("No such file or directory (os error 2)"),
             dms_screenshot: Check::fail("not an Umbriel session"),
-            grim: Check::fail("missing grim"),
             x11_display: Check::fail("not a native X11 session"),
         }
     }

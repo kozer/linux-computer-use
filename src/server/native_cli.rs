@@ -54,6 +54,7 @@ pub(crate) const CLI_TOOLS: &[&str] = &[
     "set_value",
     "focus_element",
     "select_text",
+    "run_batch",
     "complete_interaction",
 ];
 
@@ -170,7 +171,7 @@ fn parse_arguments(tool: &str, raw: &str) -> Result<Value> {
 }
 
 fn cli_router() -> rmcp::handler::server::router::tool::ToolRouter<ComputerUseLinux> {
-    ComputerUseLinux::default().router_with_completion(true)
+    ComputerUseLinux::default().router_with_options(true, false, false)
 }
 
 fn schema_properties(tool: &str) -> Vec<String> {
@@ -261,6 +262,7 @@ async fn execute(server: &ComputerUseLinux, tool: &str, arguments: Value) -> Res
         "set_value" => content_result(server.set_value(params(tool, a)?).await),
         "focus_element" => output(server.focus_element(params(tool, a)?).await),
         "select_text" => output(server.select_text(params(tool, a)?).await),
+        "run_batch" => content_result(Ok(server.run_batch(params(tool, a)?).await)),
         // An explicit CLI call is the opt-in, so the MCP env gate does not apply.
         "complete_interaction" => serde_json::to_value(
             send_completion_notification(Path::new("notify-send"), Duration::from_secs(2)).await,
