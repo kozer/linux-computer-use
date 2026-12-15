@@ -1113,7 +1113,7 @@ pub(crate) async fn drag(
     tokio::time::sleep(Duration::from_millis(35)).await;
     for (stream, x, y) in points {
         notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y).await?;
-        tokio::time::sleep(crate::pointer_path::DRAG_STEP_DELAY).await;
+        tokio::time::sleep(crate::pointer_path::drag_step_delay()).await;
     }
     notify_pointer_button(
         &proxy,

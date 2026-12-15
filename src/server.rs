@@ -607,6 +607,14 @@ impl ComputerUseLinux {
                 Ok(p) => finish_result(self.resize_window(Parameters(p)).await),
                 Err(err) => err,
             },
+            "annotate" => match parse_args::<AnnotateParams>(name, args) {
+                Ok(p) => json_to_call_result(self.annotate(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "clear_annotations" => match parse_args::<ClearAnnotationsParams>(name, args) {
+                Ok(p) => json_to_call_result(self.clear_annotations(Parameters(p)).await),
+                Err(err) => err,
+            },
             _ => CallToolResult::error(vec![ContentBlock::text(format!(
                 "tool {name:?} is not callable from run_batch or js"
             ))]),
@@ -843,6 +851,77 @@ impl ComputerUseLinux {
             });
         }
         Json(send_completion_notification(Path::new("notify-send"), Duration::from_secs(2)).await)
+    }
+
+    #[tool(
+        name = "annotate",
+        description = "Draw a click-through on-screen annotation (circle, rect, arrow, or label) via the computer-use-linux-indicator Wayland overlay. Useful for pointing out UI elements, guiding the user, or showing live commentary. Automatically hidden during screen captures so screenshots stay clean.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn annotate(
+        &self,
+        Parameters(params): Parameters<AnnotateParams>,
+    ) -> Json<AnnotateOutput> {
+        let space = if params.logical.unwrap_or(false) {
+            None
+        } else {
+            self.desktop_size.lock().ok().and_then(|g| *g)
+        };
+        let spec = crate::indicator::AnnotationSpec {
+            id: params.id,
+            kind: params.kind,
+            x: params.x,
+            y: params.y,
+            x2: params.x2,
+            y2: params.y2,
+            width: params.width,
+            height: params.height,
+            radius: params.radius,
+            text: params.text,
+            color: params.color,
+            ttl_ms: params.ttl_ms,
+        };
+        let shown = self.indicator.annotate(spec, space).await;
+        Json(AnnotateOutput {
+            ok: true,
+            shown,
+            note: if shown {
+                "Annotation sent to overlay.".into()
+            } else {
+                "Overlay is disabled or unavailable in this session.".into()
+            },
+        })
+    }
+
+    #[tool(
+        name = "clear_annotations",
+        description = "Clear all click-through on-screen annotations (or one matching `id`) from the overlay.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn clear_annotations(
+        &self,
+        Parameters(params): Parameters<ClearAnnotationsParams>,
+    ) -> Json<AnnotateOutput> {
+        let shown = self.indicator.clear_annotations(params.id.as_deref()).await;
+        Json(AnnotateOutput {
+            ok: true,
+            shown,
+            note: if shown {
+                "Clear command sent to overlay.".into()
+            } else {
+                "Overlay is disabled or unavailable in this session.".into()
+            },
+        })
     }
 
     #[tool(
@@ -5248,6 +5327,60 @@ pub(crate) fn shell_execution_enabled() -> bool {
     shell_execution_enabled_value(env::var(SHELL_ENABLE_ENV).ok().as_deref())
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub(crate) struct AnnotateParams {
+    /// Optional identifier so a later call can replace or clear this annotation.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Visual shape: `circle`, `rect`, `arrow`, or `label`.
+    pub kind: crate::indicator::AnnotationKind,
+    /// Anchor X coordinate (screenshot pixels if a capture size is cached, or logical desktop pixels when `logical=true`).
+    pub x: i32,
+    /// Anchor Y coordinate.
+    pub y: i32,
+    /// Target X coordinate for `arrow`.
+    #[serde(default)]
+    pub x2: Option<i32>,
+    /// Target Y coordinate for `arrow`.
+    #[serde(default)]
+    pub y2: Option<i32>,
+    /// Width in pixels for `rect` (default 160).
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Height in pixels for `rect` (default 64).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Radius in pixels for `circle` (default 36).
+    #[serde(default)]
+    pub radius: Option<u32>,
+    /// Optional callout text shown with the shape (or standalone for `label`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Hex (`#RRGGBB`) or named color (`red`, `orange`, `amber`, `green`, `cyan`, `blue`, `purple`, `pink`, `white`).
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Time-to-live in milliseconds (default 8000, clamped 500..=60000).
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+    /// Treat `x`/`y` directly as logical desktop coordinates instead of screenshot pixels (default false).
+    #[serde(default)]
+    pub logical: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub(crate) struct ClearAnnotationsParams {
+    /// Specific annotation id to remove; omit to clear all on-screen annotations.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct AnnotateOutput {
+    pub ok: bool,
+    pub shown: bool,
+    pub note: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 struct CompletionOutput {
     ok: bool,
@@ -9262,6 +9395,10 @@ impl ComputerUseLinux {
                 focus.focused_window.as_ref().map(|window| window.window_id)
             ))
         }
+    }
+
+    pub(crate) fn indicator(&self) -> &crate::indicator::Indicator {
+        &self.indicator
     }
 
     fn cache_desktop_size(&self, width: u32, height: u32) {
@@ -15313,7 +15450,7 @@ async fn run_xdotool_drag(
         };
     if first_error.is_none() {
         for (x, y) in crate::pointer_path::drag_points(start, end) {
-            sleep(crate::pointer_path::DRAG_STEP_DELAY).await;
+            sleep(crate::pointer_path::drag_step_delay()).await;
             match xdotool_pointer_output(
                 program,
                 &[

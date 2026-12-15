@@ -65,6 +65,9 @@ pub(crate) struct RunBatchParams {
     /// Automatically pass the latest `snapshot_id` returned by `get_app_state` or `include_tree` to subsequent element-targeted steps that omit `snapshot_id` (default true).
     #[serde(default)]
     pub auto_snapshot_id: Option<bool>,
+    /// Abort the batch immediately if the user moves the physical mouse or presses a key (defaults to `COMPUTER_USE_LINUX_YIELD_ON_HUMAN_INPUT=1`). Double-tapping `Esc` always aborts.
+    #[serde(default)]
+    pub yield_on_human_input: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -541,6 +544,26 @@ pub(crate) async fn execute_batch(
     let delay_ms = params.delay_ms.unwrap_or(0).min(MAX_BATCH_DELAY_MS);
     let stop_on_error = params.stop_on_error.unwrap_or(true);
     let auto_snapshot_id = params.auto_snapshot_id.unwrap_or(true);
+    let yield_on_human = params
+        .yield_on_human_input
+        .unwrap_or_else(crate::human_interrupt::yield_env_enabled);
+    let interrupt_guard = crate::human_interrupt::HumanInterruptGuard::start(yield_on_human);
+
+    async fn interruptible_sleep(
+        ms: u64,
+        guard: &crate::human_interrupt::HumanInterruptGuard,
+    ) -> Option<crate::human_interrupt::InterruptReason> {
+        let mut remaining = ms;
+        while remaining > 0 {
+            if let Some(reason) = guard.interrupted() {
+                return Some(reason);
+            }
+            let chunk = remaining.min(25);
+            sleep(Duration::from_millis(chunk)).await;
+            remaining -= chunk;
+        }
+        guard.interrupted()
+    }
 
     let started = Instant::now();
     let total_steps = params.steps.len();
@@ -548,8 +571,15 @@ pub(crate) async fn execute_batch(
     let mut captured_images: Vec<ContentBlock> = Vec::new();
     let mut latest_snapshot_id: Option<String> = None;
     let mut all_ok = true;
+    let mut interrupted_by: Option<&'static str> = None;
 
     for (idx, step) in params.steps.into_iter().enumerate() {
+        if let Some(reason) = interrupt_guard.interrupted() {
+            interrupted_by = Some(reason.as_str());
+            all_ok = false;
+            server.indicator().action("interrupted").await;
+            break;
+        }
         let has_tool = step
             .tool
             .as_deref()
@@ -575,7 +605,12 @@ pub(crate) async fn execute_batch(
 
         if let Some(ms) = step.sleep_ms {
             let clamped = ms.min(MAX_SLEEP_MS);
-            sleep(Duration::from_millis(clamped)).await;
+            if let Some(reason) = interruptible_sleep(clamped, &interrupt_guard).await {
+                interrupted_by = Some(reason.as_str());
+                all_ok = false;
+                server.indicator().action("interrupted").await;
+                break;
+            }
             results.push(BatchStepSummary {
                 step: idx,
                 action: format!("sleep({clamped}ms)"),
@@ -661,7 +696,12 @@ pub(crate) async fn execute_batch(
         }
 
         if delay_ms > 0 && idx + 1 < total_steps {
-            sleep(Duration::from_millis(delay_ms)).await;
+            if let Some(reason) = interruptible_sleep(delay_ms, &interrupt_guard).await {
+                interrupted_by = Some(reason.as_str());
+                all_ok = false;
+                server.indicator().action("interrupted").await;
+                break;
+            }
         }
     }
 
@@ -673,7 +713,7 @@ pub(crate) async fn execute_batch(
         blocks.push(img);
     }
 
-    let summary = json!({
+    let mut summary = json!({
         "ok": all_ok,
         "completed_steps": results.len(),
         "total_steps": total_steps,
@@ -681,6 +721,12 @@ pub(crate) async fn execute_batch(
         "snapshot_id": latest_snapshot_id,
         "results": results,
     });
+    if let (Some(obj), Some(reason)) = (summary.as_object_mut(), interrupted_by) {
+        obj.insert(
+            "interrupted_by".to_string(),
+            Value::String(reason.to_string()),
+        );
+    }
     blocks.push(ContentBlock::text(summary.to_string()));
 
     let mut out = if all_ok {
@@ -896,6 +942,7 @@ mod tests {
                 delay_ms: None,
                 stop_on_error: None,
                 auto_snapshot_id: None,
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -912,6 +959,7 @@ mod tests {
                 delay_ms: None,
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -945,6 +993,7 @@ mod tests {
                     delay_ms: None,
                     stop_on_error: Some(true),
                     auto_snapshot_id: Some(true),
+                    yield_on_human_input: None,
                 },
             )
             .await;
@@ -1033,6 +1082,7 @@ mod tests {
                 delay_ms: Some(0),
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -1395,6 +1445,7 @@ return {
                 delay_ms: Some(0),
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -1421,6 +1472,7 @@ return {
                 delay_ms: Some(0),
                 stop_on_error: Some(false),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -1458,6 +1510,7 @@ return {
                 delay_ms: None,
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -1638,6 +1691,7 @@ const afterRegex = urls.length + (quoteRe.test("'") ? 1 : 0) + ratio;
                 delay_ms: Some(0),
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;
@@ -2255,6 +2309,7 @@ return { windowErr, errors: state.errors, hint: state.permissions_hint, cut: "a\
                 delay_ms: None,
                 stop_on_error: Some(true),
                 auto_snapshot_id: Some(true),
+                yield_on_human_input: None,
             },
         )
         .await;

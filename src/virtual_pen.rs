@@ -1723,7 +1723,7 @@ fn run_pen(
                 events
                     .hover(device_value(*point, &area), false)
                     .map_err(started)?;
-                std::thread::sleep(crate::pointer_path::DRAG_STEP_DELAY);
+                std::thread::sleep(crate::pointer_path::drag_step_delay());
             }
             let last = *path.last().expect("the drag has points");
             events.settle(device_value(last, &area)).map_err(started)?;

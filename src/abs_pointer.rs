@@ -337,7 +337,7 @@ impl AbsPointer {
             if let Err(error) = self.move_to(x, y) {
                 return Err(self.release_after_error(code, error));
             }
-            sleep(crate::pointer_path::DRAG_STEP_DELAY);
+            sleep(crate::pointer_path::drag_step_delay());
         }
         if let Err(error) = self.release_button(code) {
             return Err(self.release_after_error(code, error));

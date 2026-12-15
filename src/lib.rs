@@ -15,6 +15,7 @@ mod diagnostics_impl;
 mod ei_input;
 mod gnome_extension;
 mod http_listen;
+mod human_interrupt;
 mod hyprland_input;
 mod identity;
 pub mod indicator;

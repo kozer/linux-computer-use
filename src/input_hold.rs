@@ -533,7 +533,7 @@ fn drain(device: &mut Device, out: &mut Vec<RawEvent>) {
     }
 }
 
-fn event_device_paths() -> Result<Vec<PathBuf>> {
+pub(crate) fn event_device_paths() -> Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = fs::read_dir("/dev/input")
         .context("read /dev/input")?
         .filter_map(|entry| entry.ok())
@@ -548,7 +548,7 @@ fn event_device_paths() -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn device_caps(path: &Path, device: &Device) -> DeviceCaps {
+pub(crate) fn device_caps(path: &Path, device: &Device) -> DeviceCaps {
     let name = device.name().unwrap_or_default().to_string();
     let virtual_device = device.input_id().bus_type().0 == BUS_VIRTUAL || sysfs_is_virtual(path);
     DeviceCaps {

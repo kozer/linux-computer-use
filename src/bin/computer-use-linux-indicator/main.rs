@@ -30,8 +30,8 @@ use std::{
 };
 
 use computer_use_linux::indicator::{
-    capture_lock_path, socket_path, Capture, IndicatorEvent, CAPTURE_REPLY_EMPTY,
-    CAPTURE_REPLY_SHOWN, GLIDE, HIDE_SETTLE,
+    capture_lock_path, glide_duration, socket_path, AnnotationKind, AnnotationSpec, Capture,
+    IndicatorEvent, CAPTURE_REPLY_EMPTY, CAPTURE_REPLY_SHOWN, HIDE_SETTLE,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
@@ -118,6 +118,9 @@ fn tool_label(tool: &str) -> &str {
         "move_window" => "moving window",
         "resize_window" => "resizing window",
         "screenshot" | "get_app_state" => "looking at the screen",
+        "annotate" => "annotating",
+        "clear_annotations" => "clearing overlay",
+        "interrupted" => "stopped by user",
         other => other,
     }
 }
@@ -128,6 +131,14 @@ enum Kind {
     Pill,
     Bubble,
     Edge(EdgeKind),
+    Annotations,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveAnnotation {
+    spec: AnnotationSpec,
+    space: Option<(u32, u32)>,
+    expires: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,7 +238,16 @@ impl Glide {
             to,
             start: Instant::now(),
             // Never longer than the server waits before the real input.
-            duration: (0.16 + dist / 4000.0).clamp(0.2, GLIDE.as_secs_f32() - 0.03),
+            duration: {
+                let target = glide_duration().as_secs_f32();
+                if target <= 0.01 {
+                    0.001
+                } else {
+                    let hi = (target - 0.02).max(0.05);
+                    let lo = (0.16_f32).min(hi);
+                    (0.16 + dist / 4000.0).clamp(lo, hi)
+                }
+            },
             press,
         }
     }
@@ -275,6 +295,7 @@ struct App {
     glide: Option<Glide>,
     pulse: Option<(Instant, (f32, f32))>,
     keyboard: Option<(Instant, Keyboard)>,
+    annotations: Vec<ActiveAnnotation>,
     last_action: Instant,
     shown_at: Instant,
     fading: Option<Instant>,
@@ -397,7 +418,7 @@ impl App {
     }
 
     fn settling(&self) -> bool {
-        self.last_action.elapsed().as_secs_f32() < SETTLE + GLIDE.as_secs_f32()
+        self.last_action.elapsed().as_secs_f32() < SETTLE + glide_duration().as_secs_f32()
     }
 
     fn busy(&self) -> bool {
@@ -407,6 +428,7 @@ impl App {
             || self.settling()
             || self.shown_at.elapsed().as_secs_f32() < FADE_IN
             || self.keyboard.is_some()
+            || !self.annotations.is_empty()
     }
 
     /// 0..1 envelope: fade in on show, fade out after idling.
@@ -423,12 +445,39 @@ impl App {
         self.tool = event.tool;
         self.last_action = Instant::now();
         self.fading = None;
+        if let Some(clear) = event.clear_annotations.as_deref() {
+            if clear == "*" {
+                self.annotations.clear();
+            } else {
+                self.annotations
+                    .retain(|ann| ann.spec.id.as_deref() != Some(clear));
+            }
+        }
+        if let Some(spec) = event.annotation {
+            let ttl = spec.ttl_ms.unwrap_or(8_000).clamp(500, 60_000);
+            if let Some(id) = spec.id.as_deref() {
+                self.annotations
+                    .retain(|ann| ann.spec.id.as_deref() != Some(id));
+            }
+            if self.annotations.len() >= 24 {
+                self.annotations.remove(0);
+            }
+            self.annotations.push(ActiveAnnotation {
+                spec,
+                space: event.space,
+                expires: Instant::now() + Duration::from_millis(ttl),
+            });
+        }
         self.keyboard = if !event.keys.is_empty() {
             Some((Instant::now(), Keyboard::Keys(event.keys)))
-        } else {
+        } else if event.text.is_some() {
             event
                 .text
                 .map(|text| (Instant::now(), Keyboard::Text(text)))
+        } else {
+            self.keyboard
+                .take()
+                .filter(|_| self.tool != "annotate" && self.tool != "clear_annotations")
         };
         if let (Some(x), Some(y)) = (event.x, event.y) {
             let to = self.logical_point((x, y), event.space);
@@ -631,6 +680,28 @@ impl App {
             }
             _ => self.panels.retain(|panel| panel.kind != Kind::Bubble),
         }
+
+        if self.annotations.is_empty() {
+            self.panels.retain(|panel| panel.kind != Kind::Annotations);
+        } else {
+            for (output, _) in self.output_rects() {
+                if self
+                    .panels
+                    .iter()
+                    .any(|panel| panel.output == output && panel.kind == Kind::Annotations)
+                {
+                    continue;
+                }
+                self.create_panel(
+                    qh,
+                    Kind::Annotations,
+                    &output,
+                    Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                    (0, 0),
+                    (0, 0),
+                );
+            }
+        }
     }
 
     fn tick(&mut self, qh: &QueueHandle<Self>) {
@@ -656,12 +727,17 @@ impl App {
         {
             self.keyboard = None;
         }
+        let now = Instant::now();
+        self.annotations.retain(|ann| ann.expires > now);
         match self.fading {
             Some(at) if at.elapsed().as_secs_f32() > FADE_OUT => {
                 self.hide();
                 return;
             }
-            None if self.visible() && self.last_action.elapsed() > IDLE_BEFORE_FADE => {
+            None if self.visible()
+                && self.annotations.is_empty()
+                && self.last_action.elapsed() > IDLE_BEFORE_FADE =>
+            {
                 self.fading = Some(Instant::now());
             }
             _ => {}
@@ -795,6 +871,20 @@ impl App {
                 }
             }
             Kind::Edge(_) => {}
+            Kind::Annotations => {
+                self.fonts.get().is_some().hash(&mut signature);
+                let now_inst = Instant::now();
+                for ann in &self.annotations {
+                    ann.spec.hash(&mut signature);
+                    ann.space.hash(&mut signature);
+                    let rem = ann
+                        .expires
+                        .saturating_duration_since(now_inst)
+                        .as_secs_f32();
+                    let fade = (rem / 0.35).clamp(0.0, 1.0);
+                    ((fade * 25.0) as u32).hash(&mut signature);
+                }
+            }
         }
         let signature = signature.finish();
         if self.panels[index].drawn == Some(signature) {
@@ -834,6 +924,9 @@ impl App {
             Kind::Pill => self.draw_pill(&mut pixmap, scale, size, color, alpha, breath),
             Kind::Bubble => {
                 self.draw_bubble(&mut pixmap, scale, color, alpha * keyboard_alpha, blink)
+            }
+            Kind::Annotations => {
+                self.draw_annotations(&mut pixmap, scale, rect, color, alpha);
             }
         }
 
@@ -1032,6 +1125,167 @@ impl App {
                 }
             }
         }
+    }
+
+    fn draw_annotations(
+        &self,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        output_rect: Rect,
+        default_color: Color,
+        alpha: f32,
+    ) {
+        let now_inst = Instant::now();
+        for ann in &self.annotations {
+            let rem = ann
+                .expires
+                .saturating_duration_since(now_inst)
+                .as_secs_f32();
+            let a = (alpha * (rem / 0.35).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if a <= 0.01 {
+                continue;
+            }
+            let color = ann
+                .spec
+                .color
+                .as_deref()
+                .and_then(draw::parse_color)
+                .unwrap_or(default_color);
+            let p1 = self.logical_point((ann.spec.x, ann.spec.y), ann.space);
+            let local1 = (p1.0 - output_rect.x, p1.1 - output_rect.y);
+
+            let callout_anchor = match ann.spec.kind {
+                AnnotationKind::Circle => {
+                    let r = ann.spec.radius.unwrap_or(36).clamp(8, 600) as f32;
+                    draw::ring(
+                        pixmap,
+                        scale,
+                        local1,
+                        r + 2.5,
+                        8.0,
+                        draw::with_alpha(color, 0.22 * a),
+                    );
+                    draw::ring(
+                        pixmap,
+                        scale,
+                        local1,
+                        r,
+                        3.5,
+                        draw::with_alpha(color, 0.96 * a),
+                    );
+                    (local1.0 + r + 10.0, local1.1 - 16.0)
+                }
+                AnnotationKind::Rect => {
+                    let w = ann.spec.width.unwrap_or(160).clamp(12, 3840) as f32;
+                    let h = ann.spec.height.unwrap_or(64).clamp(12, 2160) as f32;
+                    draw::fill_rounded(
+                        pixmap,
+                        scale,
+                        (local1.0, local1.1, w, h),
+                        10.0,
+                        draw::with_alpha(color, 0.12 * a),
+                    );
+                    draw::stroke_rounded(
+                        pixmap,
+                        scale,
+                        (local1.0, local1.1, w, h),
+                        10.0,
+                        3.0,
+                        draw::with_alpha(color, 0.95 * a),
+                    );
+                    (local1.0, (local1.1 - 36.0).max(8.0))
+                }
+                AnnotationKind::Arrow => {
+                    let p2 = self.logical_point(
+                        (
+                            ann.spec.x2.unwrap_or(ann.spec.x + 80),
+                            ann.spec.y2.unwrap_or(ann.spec.y + 80),
+                        ),
+                        ann.space,
+                    );
+                    let local2 = (p2.0 - output_rect.x, p2.1 - output_rect.y);
+                    draw::line_arrow(
+                        pixmap,
+                        scale,
+                        (local1.0 + 1.5, local1.1 + 2.0),
+                        (local2.0 + 1.5, local2.1 + 2.0),
+                        6.0,
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.42 * a).unwrap_or(Color::BLACK),
+                    );
+                    draw::line_arrow(
+                        pixmap,
+                        scale,
+                        local1,
+                        local2,
+                        4.0,
+                        draw::with_alpha(color, 0.96 * a),
+                    );
+                    (local1.0, (local1.1 - 34.0).max(8.0))
+                }
+                AnnotationKind::Label => local1,
+            };
+
+            if let Some(text) = ann
+                .spec
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.draw_callout(pixmap, scale, output_rect, callout_anchor, text, color, a);
+            }
+        }
+    }
+
+    fn draw_callout(
+        &self,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        output_rect: Rect,
+        anchor: (f32, f32),
+        text: &str,
+        color: Color,
+        alpha: f32,
+    ) {
+        let Some(fonts) = self.fonts.get() else {
+            return;
+        };
+        let shown: String = text.chars().take(120).collect();
+        let text_size = 14.0;
+        let text_w = font::measure(&fonts.semibold, text_size, &shown);
+        let (ascent, line) = font::line_metrics(&fonts.semibold, text_size);
+        let (pad_x, pad_y, bar_w, gap) = (12.0, 7.0, 4.0, 8.0);
+        let w = pad_x + bar_w + gap + text_w + pad_x;
+        let h = line + pad_y * 2.0;
+        let x = anchor.0.clamp(8.0, (output_rect.w - w - 8.0).max(8.0));
+        let y = anchor.1.clamp(8.0, (output_rect.h - h - 8.0).max(8.0));
+        draw::panel(
+            pixmap,
+            scale,
+            (x, y, w, h),
+            10.0,
+            Color::from_rgba(0.08, 0.09, 0.12, 0.90 * alpha).unwrap_or(Color::BLACK),
+            draw::with_alpha(color, 0.65 * alpha),
+            0.40 * alpha,
+        );
+        draw::fill_rounded(
+            pixmap,
+            scale,
+            (x + pad_x * 0.7, y + pad_y, bar_w, line),
+            2.0,
+            draw::with_alpha(color, 0.98 * alpha),
+        );
+        font::draw(
+            pixmap,
+            &fonts.semibold,
+            text_size * scale,
+            (
+                (x + pad_x * 0.7 + bar_w + gap) * scale,
+                (y + pad_y + ascent) * scale,
+            ),
+            &shown,
+            white(0.96 * alpha),
+        );
     }
 
     fn bubble_frame(
@@ -1359,6 +1613,7 @@ fn run_layer_shell() -> Result<(), String> {
         glide: None,
         pulse: None,
         keyboard: None,
+        annotations: Vec::new(),
         last_action: Instant::now(),
         shown_at: Instant::now(),
         fading: None,

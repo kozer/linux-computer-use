@@ -308,6 +308,84 @@ pub fn to_argb8888(pixmap: &Pixmap, canvas: &mut [u8]) {
     }
 }
 
+/// Parses a hex (`#RGB`, `#RRGGBB`) or named color for Skydive-style overlays.
+pub fn parse_color(spec: &str) -> Option<Color> {
+    let s = spec.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Color::from_rgba8(r, g, b, 255));
+        }
+        if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some(Color::from_rgba8(r, g, b, 255));
+        }
+        return None;
+    }
+    let rgb = match s.as_str() {
+        "red" => (0xF8, 0x71, 0x71),
+        "orange" => (0xFB, 0x92, 0x3C),
+        "amber" | "yellow" => (0xFB, 0xBF, 0x24),
+        "green" => (0x4A, 0xDE, 0x80),
+        "cyan" | "teal" => (0x22, 0xD3, 0xEE),
+        "blue" => (0x60, 0xA5, 0xFA),
+        "purple" | "violet" => (0xC0, 0x84, 0xFC),
+        "pink" => (0xF4, 0x72, 0xB6),
+        "white" => (0xF8, 0xFA, 0xFC),
+        _ => return None,
+    };
+    Some(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 255))
+}
+
+/// Draws a crisp anti-aliased arrow from `from` to `to` with a filled head.
+pub fn line_arrow(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    from: (f32, f32),
+    to: (f32, f32),
+    width: f32,
+    color: Color,
+) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = dx.hypot(dy);
+    if len < 2.0 {
+        return;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (px, py) = (-uy, ux);
+    let head_len = (width * 4.2).clamp(12.0, 26.0).min(len * 0.55);
+    let head_half = head_len * 0.52;
+    let shaft_end = (to.0 - ux * (head_len * 0.72), to.1 - uy * (head_len * 0.72));
+    let transform = Transform::from_scale(scale, scale);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(from.0, from.1);
+    pb.line_to(shaft_end.0, shaft_end.1);
+    if let Some(shaft) = pb.finish() {
+        let stroke = Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&shaft, &solid(color), &stroke, transform, None);
+    }
+
+    let base = (to.0 - ux * head_len, to.1 - uy * head_len);
+    let mut head_pb = PathBuilder::new();
+    head_pb.move_to(to.0, to.1);
+    head_pb.line_to(base.0 + px * head_half, base.1 + py * head_half);
+    head_pb.line_to(base.0 - px * head_half, base.1 - py * head_half);
+    head_pb.close();
+    if let Some(head) = head_pb.finish() {
+        pixmap.fill_path(&head, &solid(color), FillRule::Winding, transform, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +415,33 @@ mod tests {
         let mut canvas = [0u8; 4];
         to_argb8888(&pixmap, &mut canvas);
         assert_eq!(canvas, [30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn parse_color_supports_hex_and_named() {
+        assert_eq!(
+            parse_color("#ff00aa"),
+            Some(Color::from_rgba8(255, 0, 170, 255))
+        );
+        assert_eq!(
+            parse_color("#0f8"),
+            Some(Color::from_rgba8(0, 255, 136, 255))
+        );
+        assert!(parse_color("amber").is_some());
+        assert_eq!(parse_color("not-a-color"), None);
+    }
+
+    #[test]
+    fn line_arrow_paints_pixels_along_path() {
+        let mut pixmap = Pixmap::new(100, 100).expect("pixmap");
+        line_arrow(
+            &mut pixmap,
+            1.0,
+            (10.0, 50.0),
+            (80.0, 50.0),
+            3.0,
+            Color::WHITE,
+        );
+        assert!(pixmap.data().iter().any(|&b| b > 0));
     }
 }

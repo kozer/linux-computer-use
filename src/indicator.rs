@@ -36,6 +36,7 @@ use rmcp::{
     model::{Implementation, RequestMetaObject},
     Peer, RoleServer,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Overlay binary name, resolved next to the server binary or on `PATH`.
@@ -51,10 +52,42 @@ const DISABLE_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR";
 const HIDE_TEXT_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR_HIDE_TEXT";
 const AGENT_ENV: &str = "COMPUTER_USE_LINUX_AGENT_NAME";
 const BINARY_ENV: &str = "COMPUTER_USE_LINUX_INDICATOR_BIN";
+const CURSOR_SPEED_ENV: &str = "COMPUTER_USE_LINUX_CURSOR_SPEED";
 
-/// How long the overlay cursor takes to reach a target. Pointer actions wait
-/// this long so the cursor lands before the real input happens.
+/// How long the overlay cursor takes to reach a target at default (`normal`)
+/// speed. Pointer actions wait this long so the cursor lands before real input.
 pub const GLIDE: Duration = Duration::from_millis(350);
+
+/// Configurable cursor motion speed (`COMPUTER_USE_LINUX_CURSOR_SPEED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorSpeed {
+    Instant,
+    Fast,
+    Normal,
+    Slow,
+}
+
+pub fn parse_cursor_speed(raw: Option<&str>) -> CursorSpeed {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("instant" | "0" | "max") => CursorSpeed::Instant,
+        Some("fast") => CursorSpeed::Fast,
+        Some("slow") => CursorSpeed::Slow,
+        _ => CursorSpeed::Normal,
+    }
+}
+
+pub fn cursor_speed() -> CursorSpeed {
+    parse_cursor_speed(env::var(CURSOR_SPEED_ENV).ok().as_deref())
+}
+
+pub fn glide_duration() -> Duration {
+    match cursor_speed() {
+        CursorSpeed::Instant => Duration::ZERO,
+        CursorSpeed::Fast => Duration::from_millis(100),
+        CursorSpeed::Normal => GLIDE,
+        CursorSpeed::Slow => Duration::from_millis(700),
+    }
+}
 /// Time for the compositor to drop overlay surfaces before a capture.
 pub const HIDE_SETTLE: Duration = Duration::from_millis(120);
 /// How long to wait for the overlay to answer `capture: begin`.
@@ -99,6 +132,59 @@ pub struct IndicatorEvent {
     /// Typed text (tail only, possibly masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Optional Skydive-style on-screen annotation drawn on the click-through overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<AnnotationSpec>,
+    /// Clear on-screen annotations: `"*"` removes all; any other id removes that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_annotations: Option<String>,
+}
+
+/// Visual shape for an on-screen overlay annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AnnotationKind {
+    Circle,
+    Rect,
+    Arrow,
+    Label,
+}
+
+/// One Skydive-style click-through screen annotation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct AnnotationSpec {
+    /// Optional identifier so a later call can replace or clear this annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: AnnotationKind,
+    /// Anchor X coordinate (in capture space when `space` is provided, else logical pixels).
+    pub x: i32,
+    /// Anchor Y coordinate (in capture space when `space` is provided, else logical pixels).
+    pub y: i32,
+    /// Target X coordinate for `arrow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x2: Option<i32>,
+    /// Target Y coordinate for `arrow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y2: Option<i32>,
+    /// Width in pixels for `rect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Height in pixels for `rect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Radius in pixels for `circle` (default 36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u32>,
+    /// Optional callout text shown with the shape (or standalone for `label`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Hex (`#RRGGBB`) or named color (`red`, `orange`, `amber`, `green`, `cyan`, `blue`, `purple`, `pink`, `white`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Time-to-live in milliseconds (default 8000, clamped 500..=60000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
 }
 
 /// Path of the overlay socket, or `None` without `XDG_RUNTIME_DIR`.
@@ -392,7 +478,10 @@ impl Indicator {
             ..self.event(tool)
         };
         if self.send(&event).await {
-            tokio::time::sleep(GLIDE).await;
+            let glide = glide_duration();
+            if !glide.is_zero() {
+                tokio::time::sleep(glide).await;
+            }
         }
     }
 
@@ -408,6 +497,30 @@ impl Indicator {
             ..self.event(tool)
         };
         self.send(&event).await;
+    }
+
+    /// Draws a Skydive-style click-through annotation on the overlay.
+    pub(crate) async fn annotate(&self, spec: AnnotationSpec, space: Option<(u32, u32)>) -> bool {
+        let event = IndicatorEvent {
+            space,
+            annotation: Some(spec),
+            ..self.event("annotate")
+        };
+        self.send(&event).await
+    }
+
+    /// Clears all annotations (`id = None`) or a specific annotation by id.
+    pub(crate) async fn clear_annotations(&self, id: Option<&str>) -> bool {
+        let target = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*")
+            .to_string();
+        let event = IndicatorEvent {
+            clear_annotations: Some(target),
+            ..self.event("clear_annotations")
+        };
+        self.send(&event).await
     }
 
     /// Reports an action that moves no pointer.
@@ -1180,5 +1293,41 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(begin.unwrap(), r#"{"capture":"begin"}"#);
+    }
+
+    #[test]
+    fn cursor_speed_parses_known_presets() {
+        assert_eq!(parse_cursor_speed(Some("instant")), CursorSpeed::Instant);
+        assert_eq!(parse_cursor_speed(Some("FAST")), CursorSpeed::Fast);
+        assert_eq!(parse_cursor_speed(Some("slow")), CursorSpeed::Slow);
+        assert_eq!(parse_cursor_speed(None), CursorSpeed::Normal);
+        assert_eq!(parse_cursor_speed(Some("other")), CursorSpeed::Normal);
+    }
+
+    #[test]
+    fn annotation_event_round_trips_json() {
+        let ev = IndicatorEvent {
+            agent: "Antigravity".into(),
+            tool: "annotate".into(),
+            space: Some((1920, 1080)),
+            annotation: Some(AnnotationSpec {
+                id: Some("tip1".into()),
+                kind: AnnotationKind::Circle,
+                x: 420,
+                y: 300,
+                x2: None,
+                y2: None,
+                width: None,
+                height: None,
+                radius: Some(44),
+                text: Some("Click here".into()),
+                color: Some("amber".into()),
+                ttl_ms: Some(5000),
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&ev).expect("serialize");
+        let decoded: IndicatorEvent = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, ev);
     }
 }

@@ -5,6 +5,17 @@ use std::time::Duration;
 pub(crate) const DRAG_STEPS: i64 = 20;
 pub(crate) const DRAG_STEP_DELAY: Duration = Duration::from_millis(30);
 
+/// Drag step pacing scaled by `COMPUTER_USE_LINUX_CURSOR_SPEED`
+/// (`instant` -> 5ms, `fast` -> 15ms, `normal` -> 30ms, `slow` -> 60ms).
+pub(crate) fn drag_step_delay() -> Duration {
+    match crate::indicator::cursor_speed() {
+        crate::indicator::CursorSpeed::Instant => Duration::from_millis(5),
+        crate::indicator::CursorSpeed::Fast => Duration::from_millis(15),
+        crate::indicator::CursorSpeed::Normal => DRAG_STEP_DELAY,
+        crate::indicator::CursorSpeed::Slow => Duration::from_millis(60),
+    }
+}
+
 pub(crate) fn drag_points(start: (i32, i32), end: (i32, i32)) -> impl Iterator<Item = (i32, i32)> {
     (1..=DRAG_STEPS).map(move |step| {
         let interpolate = |from: i32, to: i32| {

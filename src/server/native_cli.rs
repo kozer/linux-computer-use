@@ -54,6 +54,8 @@ pub(crate) const CLI_TOOLS: &[&str] = &[
     "set_value",
     "focus_element",
     "select_text",
+    "annotate",
+    "clear_annotations",
     "run_batch",
     "complete_interaction",
 ];
