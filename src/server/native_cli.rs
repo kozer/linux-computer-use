@@ -56,6 +56,8 @@ pub(crate) const CLI_TOOLS: &[&str] = &[
     "select_text",
     "annotate",
     "clear_annotations",
+    "watch_screen",
+    "wait_for_change",
     "run_batch",
     "complete_interaction",
 ];
@@ -264,6 +266,10 @@ async fn execute(server: &ComputerUseLinux, tool: &str, arguments: Value) -> Res
         "set_value" => content_result(server.set_value(params(tool, a)?).await),
         "focus_element" => output(server.focus_element(params(tool, a)?).await),
         "select_text" => output(server.select_text(params(tool, a)?).await),
+        "annotate" => output(server.annotate(params(tool, a)?).await),
+        "clear_annotations" => output(server.clear_annotations(params(tool, a)?).await),
+        "watch_screen" => content_result(Ok(server.watch_screen(params(tool, a)?).await)),
+        "wait_for_change" => content_result(Ok(server.wait_for_change(params(tool, a)?).await)),
         "run_batch" => content_result(Ok(server.run_batch(params(tool, a)?).await)),
         // An explicit CLI call is the opt-in, so the MCP env gate does not apply.
         "complete_interaction" => serde_json::to_value(

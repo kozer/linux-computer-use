@@ -316,6 +316,7 @@ pub struct ComputerUseLinux {
     capture_layout: Arc<Mutex<CaptureLayout>>,
     /// On-screen activity overlay (opt-out via `COMPUTER_USE_LINUX_INDICATOR=0`).
     indicator: Arc<crate::indicator::Indicator>,
+    frame_stream: Arc<crate::frame_stream::FrameStream>,
     /// Private files for trees too large to return inline; removed on exit.
     tree_spiller: Arc<crate::tree_spill::TreeSpiller>,
     /// Diagnostics behind get_app_state's readiness block. Failed observations,
@@ -615,6 +616,18 @@ impl ComputerUseLinux {
                 Ok(p) => json_to_call_result(self.clear_annotations(Parameters(p)).await),
                 Err(err) => err,
             },
+            "watch_screen" => {
+                match parse_args::<crate::frame_stream::WatchScreenParams>(name, args) {
+                    Ok(p) => self.watch_screen(Parameters(p)).await,
+                    Err(err) => err,
+                }
+            }
+            "wait_for_change" => {
+                match parse_args::<crate::frame_stream::WaitForChangeParams>(name, args) {
+                    Ok(p) => self.wait_for_change(Parameters(p)).await,
+                    Err(err) => err,
+                }
+            }
             _ => CallToolResult::error(vec![ContentBlock::text(format!(
                 "tool {name:?} is not callable from run_batch or js"
             ))]),
@@ -922,6 +935,174 @@ impl ComputerUseLinux {
                 "Overlay is disabled or unavailable in this session.".into()
             },
         })
+    }
+
+    #[tool(
+        name = "watch_screen",
+        description = "Control the low-latency continuous PPM frame buffer (`start`, `stop`, `status`, or `latest`). When running, `latest` returns the cached frame in milliseconds instead of waiting for PNG encoding; automatically stops after idle_timeout_secs (default 60s).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn watch_screen(
+        &self,
+        Parameters(params): Parameters<crate::frame_stream::WatchScreenParams>,
+    ) -> CallToolResult {
+        use crate::frame_stream::{default_idle_secs, encode_frame_jpeg, WatchAction};
+        match params.action {
+            WatchAction::Start => {
+                let st = self.frame_stream.start(
+                    params.fps.unwrap_or(2.0),
+                    params.region,
+                    params.idle_timeout_secs.unwrap_or_else(default_idle_secs),
+                );
+                CallToolResult::structured(serde_json::to_value(st).unwrap_or_default())
+            }
+            WatchAction::Stop => {
+                self.frame_stream.stop();
+                CallToolResult::structured(
+                    serde_json::to_value(self.frame_stream.status()).unwrap_or_default(),
+                )
+            }
+            WatchAction::Status => CallToolResult::structured(
+                serde_json::to_value(self.frame_stream.status()).unwrap_or_default(),
+            ),
+            WatchAction::Latest => {
+                let max_age = params.max_age_ms.unwrap_or(600);
+                let max_width = params.max_width.unwrap_or(1920);
+                let _hold = match self.indicator.hold_for_capture().await {
+                    Ok(h) => Some(h),
+                    Err(_) => None,
+                };
+                match self
+                    .frame_stream
+                    .latest_or_capture(max_age, params.region.as_deref())
+                    .await
+                {
+                    Ok((frame, from_cache)) => {
+                        let age_ms = frame.captured_at.elapsed().as_millis() as u64;
+                        let (orig_w, orig_h) = (frame.width, frame.height);
+                        self.cache_desktop_size(orig_w, orig_h);
+                        let encoded = tokio::task::spawn_blocking(move || {
+                            encode_frame_jpeg(frame.width, frame.height, &frame.rgb, max_width, 82)
+                        })
+                        .await;
+                        match encoded {
+                            Ok(Ok((jpg, w, h))) => {
+                                let b64 = base64::Engine::encode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &jpg,
+                                );
+                                let meta = serde_json::json!({
+                                    "ok": true,
+                                    "from_cache": from_cache,
+                                    "frame_age_ms": age_ms,
+                                    "width": w,
+                                    "height": h,
+                                    "coordinate_width": orig_w,
+                                    "coordinate_height": orig_h,
+                                    "bytes": jpg.len(),
+                                    "source": "grim-ppm-stream",
+                                });
+                                CallToolResult::success(vec![
+                                    ContentBlock::image(b64, "image/jpeg"),
+                                    ContentBlock::text(meta.to_string()),
+                                ])
+                            }
+                            Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "JPEG encode failed: {e:#}"
+                            ))]),
+                            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "encode task panicked: {e}"
+                            ))]),
+                        }
+                    }
+                    Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                        "watch_screen latest failed: {e:#}"
+                    ))]),
+                }
+            }
+        }
+    }
+
+    #[tool(
+        name = "wait_for_change",
+        description = "Continuously watch the screen (or a region) via fast PPM frames until pixels change (`mode=change`, default) or stop changing (`mode=settle`). Abortable anytime by double-tapping Esc. Returns diff ratio, elapsed time, and optionally the final frame.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn wait_for_change(
+        &self,
+        Parameters(params): Parameters<crate::frame_stream::WaitForChangeParams>,
+    ) -> CallToolResult {
+        let include_image = params.include_image.unwrap_or(true);
+        let max_width = params.max_width.unwrap_or(1920);
+        match crate::frame_stream::run_wait_for_change(&params).await {
+            Ok(outcome) => {
+                let orig_w = outcome.final_frame.width;
+                let orig_h = outcome.final_frame.height;
+                self.cache_desktop_size(orig_w, orig_h);
+                let mut meta = serde_json::json!({
+                    "ok": outcome.triggered,
+                    "triggered": outcome.triggered,
+                    "mode": outcome.mode,
+                    "changed_ratio": outcome.changed_ratio,
+                    "elapsed_ms": outcome.elapsed_ms,
+                    "frames_checked": outcome.frames_checked,
+                    "coordinate_width": orig_w,
+                    "coordinate_height": orig_h,
+                });
+                if let (Some(obj), Some(reason)) = (meta.as_object_mut(), outcome.interrupted_by) {
+                    obj.insert(
+                        "interrupted_by".to_string(),
+                        serde_json::Value::String(reason.to_string()),
+                    );
+                }
+                let mut blocks = Vec::new();
+                if include_image {
+                    let frame = outcome.final_frame;
+                    if let Ok(Ok((jpg, w, h))) = tokio::task::spawn_blocking(move || {
+                        crate::frame_stream::encode_frame_jpeg(
+                            frame.width,
+                            frame.height,
+                            &frame.rgb,
+                            max_width,
+                            82,
+                        )
+                    })
+                    .await
+                    {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("width".to_string(), serde_json::json!(w));
+                            obj.insert("height".to_string(), serde_json::json!(h));
+                        }
+                        let b64 = base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &jpg,
+                        );
+                        blocks.push(ContentBlock::image(b64, "image/jpeg"));
+                    }
+                }
+                blocks.push(ContentBlock::text(meta.to_string()));
+                if outcome.triggered {
+                    CallToolResult::success(blocks)
+                } else {
+                    let mut r = CallToolResult::error(blocks);
+                    r.is_error = Some(true);
+                    r
+                }
+            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "wait_for_change failed: {e:#}"
+            ))]),
+        }
     }
 
     #[tool(

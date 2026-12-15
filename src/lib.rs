@@ -13,6 +13,7 @@ mod diagnostics_cache;
 #[path = "diagnostics.rs"]
 mod diagnostics_impl;
 mod ei_input;
+mod frame_stream;
 mod gnome_extension;
 mod http_listen;
 mod human_interrupt;
