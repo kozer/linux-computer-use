@@ -985,7 +985,9 @@ impl ComputerUseLinux {
                     Ok((frame, from_cache)) => {
                         let age_ms = frame.captured_at.elapsed().as_millis() as u64;
                         let (orig_w, orig_h) = (frame.width, frame.height);
-                        self.cache_desktop_size(orig_w, orig_h);
+                        if params.region.is_none() {
+                            self.cache_desktop_size(orig_w, orig_h);
+                        }
                         let encoded = tokio::task::spawn_blocking(move || {
                             encode_frame_jpeg(frame.width, frame.height, &frame.rgb, max_width, 82)
                         })
@@ -1048,7 +1050,9 @@ impl ComputerUseLinux {
             Ok(outcome) => {
                 let orig_w = outcome.final_frame.width;
                 let orig_h = outcome.final_frame.height;
-                self.cache_desktop_size(orig_w, orig_h);
+                if params.region.is_none() {
+                    self.cache_desktop_size(orig_w, orig_h);
+                }
                 let mut meta = serde_json::json!({
                     "ok": outcome.triggered,
                     "triggered": outcome.triggered,
