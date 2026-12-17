@@ -324,7 +324,7 @@ impl PortalClipboardSession {
         self.drain_owner_updates();
         self.portal_ping_barrier().await;
         self.drain_owner_updates();
-        if self.initial_owner_checked {
+        if self.initial_owner_checked && self.latest_owner.is_some() {
             return;
         }
         self.initial_owner_checked = true;
@@ -392,12 +392,13 @@ impl PortalClipboardSession {
         if self.owner {
             return Ok((**self.selection.borrow()).clone());
         }
+        let Some(latest_owner) = self.latest_owner.as_ref() else {
+            return Err(anyhow::Error::new(ClipboardSnapshotRefused(
+                "Clipboard owner state is unknown because the portal did not report an initial SelectionOwnerChanged signal; refusing to overwrite clipboard".to_string(),
+            )));
+        };
         let start_generation = self.owner_generation;
-        let mime_types = self
-            .latest_owner
-            .as_ref()
-            .map(|owner| filter_readable_mime_types(&owner.mime_types))
-            .unwrap_or_default();
+        let mime_types = filter_readable_mime_types(&latest_owner.mime_types);
         if mime_types.is_empty() {
             return Ok(ClipboardSelection::default());
         }
@@ -523,7 +524,7 @@ impl PortalClipboardSession {
     }
 
     pub fn selection_still_owned(&mut self) -> bool {
-        if self.was_closed_by_keyboard_cleanup() {
+        if self.was_closed_by_keyboard_cleanup() || self.keyboard.is_closed() {
             self.owner = false;
             return false;
         }
@@ -532,7 +533,12 @@ impl PortalClipboardSession {
     }
 
     pub(crate) fn can_keep_alive_as_owner(&mut self) -> bool {
-        self.selection_still_owned()
+        let portal_alive = !self.keyboard.is_closed()
+            && (self.keyboard.is_valid()
+                || (!self.was_closed_by_keyboard_cleanup()
+                    && self.keyboard.was_retired_by_release_cleanup()));
+        portal_alive
+            && self.selection_still_owned()
             && !self.selection.borrow().is_empty()
             && !self.transfer_task.is_finished()
             && !self.owner_task.is_finished()
@@ -541,13 +547,22 @@ impl PortalClipboardSession {
     pub fn keep_alive_until_replaced(self) {
         tokio::spawn(async move {
             let mut session = self;
+            let (_, mut closed_rx) = session.keyboard.closed_watch();
             while session.can_keep_alive_as_owner() {
+                if *closed_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
                     owner = session.owner_changed.recv() => match owner {
                         Some(owner) => session.apply_owner_update(owner),
                         None => break,
                     },
                     _ = &mut session.transfer_task => break,
+                    changed = closed_rx.changed() => {
+                        if changed.is_err() || *closed_rx.borrow() {
+                            break;
+                        }
+                    }
                 }
             }
             session.close().await;
@@ -593,7 +608,7 @@ impl Drop for PortalClipboardSession {
 pub async fn start_portal_keyboard_clipboard_session() -> Result<PortalClipboardSession> {
     hydrate_session_bus_env();
 
-    let connection = Connection::session()
+    let connection = crate::diagnostics::session_dbus_connection(None)
         .await
         .context("failed to connect to session bus for remote desktop clipboard portal")?;
     let persistence = remote_desktop_persistence(&connection).await;
@@ -678,6 +693,7 @@ async fn start_portal_keyboard_clipboard_session_on(
         _closed_watcher: closed_watcher,
         always_close_on_cleanup: false,
         closed_by_release_cleanup: Arc::new(AtomicBool::new(false)),
+        retired_by_release_cleanup: Arc::new(AtomicBool::new(false)),
     };
     Ok(PortalClipboardSession {
         keyboard,
@@ -899,6 +915,7 @@ mod tests {
     struct FakePortalState {
         clipboard_requested: bool,
         grant_clipboard: bool,
+        suppress_initial_owner_signal: bool,
         initial_formats: Vec<(String, Vec<u8>)>,
         fail_first_second_read: bool,
         fail_sentinel_clear: bool,
@@ -1028,7 +1045,7 @@ mod tests {
                 "/org/freedesktop/portal/desktop/request/{sender_part}/{handle_token}"
             ))
             .unwrap();
-            let (clipboard_enabled, initial_mimes) = {
+            let (clipboard_enabled, suppress_initial_owner, initial_mimes) = {
                 let state = self.state.lock().unwrap();
                 let enabled = state.clipboard_requested && state.grant_clipboard;
                 let mimes: Vec<String> = state
@@ -1036,15 +1053,17 @@ mod tests {
                     .iter()
                     .map(|(m, _)| m.clone())
                     .collect();
-                (enabled, mimes)
+                (enabled, state.suppress_initial_owner_signal, mimes)
             };
             let conn = conn.clone();
             let req_clone = req_path.clone();
             tokio::spawn(async move {
-                if clipboard_enabled && !initial_mimes.is_empty() {
+                if clipboard_enabled && !suppress_initial_owner {
                     let cb_emitter = SignalEmitter::new(&conn, PORTAL_DESKTOP_PATH).unwrap();
                     let mut opts: HashMap<String, Value<'_>> = HashMap::new();
-                    opts.insert("mime_types".to_string(), Value::from((initial_mimes,)));
+                    if !initial_mimes.is_empty() {
+                        opts.insert("mime_types".to_string(), Value::from((initial_mimes,)));
+                    }
                     opts.insert("session_is_owner".to_string(), Value::from(false));
                     let _ =
                         FakeClipboard::selection_owner_changed(&cb_emitter, session, opts).await;
@@ -1597,5 +1616,60 @@ mod tests {
             error.to_string().contains("without clipboard access"),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn fake_portal_refuses_snapshot_when_initial_owner_signal_is_missing() {
+        let state = Arc::new(StdMutex::new(FakePortalState {
+            grant_clipboard: true,
+            suppress_initial_owner_signal: true,
+            initial_formats: Vec::new(),
+            ..Default::default()
+        }));
+        let (_bus, _portal_conn, client_conn) = start_fake_portal(Arc::clone(&state)).await;
+        let mut session = start_portal_keyboard_clipboard_session_on(client_conn, None, false)
+            .await
+            .unwrap();
+
+        let error = session
+            .read_current_selection()
+            .await
+            .expect_err("missing initial owner signal must refuse snapshot instead of treating clipboard as empty");
+        assert!(
+            is_non_fatal_clipboard_error(&error),
+            "unknown owner refusal must be non-fatal: {error:#}"
+        );
+        assert!(
+            error.to_string().contains("owner state is unknown"),
+            "{error:#}"
+        );
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn fake_portal_closed_session_cannot_keep_alive_and_exits_keep_alive_loop() {
+        let state = Arc::new(StdMutex::new(FakePortalState {
+            grant_clipboard: true,
+            initial_formats: vec![("text/plain".to_string(), b"hello".to_vec())],
+            ..Default::default()
+        }));
+        let (_bus, _portal_conn, client_conn) = start_fake_portal(Arc::clone(&state)).await;
+        let mut session = start_portal_keyboard_clipboard_session_on(client_conn, None, false)
+            .await
+            .unwrap();
+        session
+            .replace_selection(ClipboardSelection::text("owned"))
+            .await
+            .unwrap();
+        assert!(session.can_keep_alive_as_owner());
+
+        // Simulate portal closing the session while we still hold ownership.
+        session.keyboard().invalidate_and_close();
+        assert!(
+            !session.can_keep_alive_as_owner(),
+            "closed portal session must not stay alive as clipboard owner"
+        );
+        assert!(!session.selection_still_owned());
+        session.close().await;
     }
 }

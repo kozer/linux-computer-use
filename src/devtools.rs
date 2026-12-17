@@ -293,6 +293,9 @@ async fn connect(port: u16) -> Result<TcpStream> {
 struct Session {
     stream: TcpStream,
     next_id: u64,
+    /// Set if a call timed out mid-read/write so the WebSocket framing may be
+    /// misaligned; later calls on this session are refused.
+    poisoned: bool,
 }
 
 impl Session {
@@ -338,7 +341,11 @@ impl Session {
         })
         .await
         .context("the DevTools WebSocket handshake timed out")??;
-        Ok(Self { stream, next_id: 1 })
+        Ok(Self {
+            stream,
+            next_id: 1,
+            poisoned: false,
+        })
     }
 
     async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
@@ -419,10 +426,13 @@ impl Session {
 
     /// One DevTools command; events that arrive before its answer are skipped.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        if self.poisoned {
+            bail!("DevTools WebSocket session is poisoned after an earlier timeout");
+        }
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({"id": id, "method": method, "params": params}).to_string();
-        timeout(CALL_TIMEOUT, async {
+        match timeout(CALL_TIMEOUT, async {
             self.send_frame(0x1, request.as_bytes()).await?;
             loop {
                 let message: Value = serde_json::from_str(&self.read_message().await?)
@@ -443,10 +453,19 @@ impl Session {
             }
         })
         .await
-        .with_context(|| format!("{method} did not answer within 5 seconds"))?
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.poisoned = true;
+                bail!("{method} did not answer within 5 seconds")
+            }
+        }
     }
 
     async fn close(mut self) {
+        if self.poisoned {
+            return;
+        }
         let _ = self.send_frame(0x8, &[]).await;
     }
 
@@ -462,10 +481,36 @@ impl Session {
     }
 
     async fn focused_field(&mut self) -> Result<FocusedField> {
+        // Run the focused/password/read-only inspection in an isolated world so
+        // untrusted page scripts cannot spoof DOM getters or prototypes.
+        let frame_tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame_id = frame_tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .context("DevTools Page.getFrameTree did not report a main frame id")?
+            .to_string();
+        let world = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": "computer-use-linux",
+                    "grantUniveralAccess": false
+                }),
+            )
+            .await?;
+        let context_id = world
+            .get("executionContextId")
+            .and_then(Value::as_u64)
+            .context("DevTools Page.createIsolatedWorld did not return executionContextId")?;
         let result = self
             .call(
                 "Runtime.evaluate",
-                json!({"expression": FOCUSED_FIELD_SCRIPT, "returnByValue": true}),
+                json!({
+                    "expression": FOCUSED_FIELD_SCRIPT,
+                    "returnByValue": true,
+                    "contextId": context_id
+                }),
             )
             .await?;
         if let Some(details) = result.get("exceptionDetails") {

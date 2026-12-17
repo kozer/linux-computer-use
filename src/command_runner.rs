@@ -38,6 +38,7 @@ fn is_text_file_busy(error: &io::Error) -> bool {
 
 /// `StdCommand::spawn` that retries a transient ETXTBSY.
 pub(crate) fn spawn_std_retrying_busy(command: &mut StdCommand) -> io::Result<std::process::Child> {
+    crate::diagnostics::apply_resolved_session_env_std(command);
     let mut attempt = 0;
     loop {
         match command.spawn() {
@@ -52,6 +53,7 @@ pub(crate) fn spawn_std_retrying_busy(command: &mut StdCommand) -> io::Result<st
 
 /// Tokio `Command::spawn` that retries a transient ETXTBSY.
 pub(crate) async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
+    crate::diagnostics::apply_resolved_session_env_tokio(command);
     let mut attempt = 0;
     loop {
         match command.spawn() {

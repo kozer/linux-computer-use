@@ -1,10 +1,12 @@
-use crate::diagnostics::hydrate_session_bus_env;
+use crate::command_runner;
+use crate::diagnostics::{hydrate_session_bus_env, session_dbus_connection, session_env_var};
 use crate::identity;
 use crate::terminal::enrich_terminal_windows;
 use crate::windowing::registry::BackendProbe;
 use crate::windowing::types::{WindowBounds, WindowInfo};
 use anyhow::{bail, Context, Result};
-use std::{collections::HashMap, process::Command};
+use std::{collections::HashMap, process::Command, sync::OnceLock, time::Duration};
+use tokio::sync::Mutex as AsyncMutex;
 use zbus::{
     names::{BusName, OwnedUniqueName},
     zvariant::OwnedValue,
@@ -16,6 +18,36 @@ pub const GNOME_SHELL_EXTENSION_BACKEND: &str = "gnome-shell-extension";
 pub const GNOME_SHELL_EXTENSION_SERVICE: &str = identity::DBUS_SERVICE;
 pub const GNOME_SHELL_EXTENSION_OBJECT_PATH: &str = identity::DBUS_OBJECT_PATH;
 const GNOME_SHELL_SERVICE: &str = "org.gnome.Shell";
+const GNOME_DBUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct CachedGnomeBus {
+    address: Option<String>,
+    connection: zbus::Connection,
+}
+
+async fn gnome_session_connection() -> Result<zbus::Connection> {
+    static SHARED_BUS: OnceLock<AsyncMutex<Option<CachedGnomeBus>>> = OnceLock::new();
+    let slot = SHARED_BUS.get_or_init(|| AsyncMutex::new(None));
+    let mut guard = slot.lock().await;
+    let current_addr = session_env_var("DBUS_SESSION_BUS_ADDRESS");
+    if let Some(cached) = guard.as_ref() {
+        if cached.address == current_addr {
+            return Ok(cached.connection.clone());
+        }
+    }
+    let connection = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        session_dbus_connection(Some(GNOME_DBUS_TIMEOUT)),
+    )
+    .await
+    .context("timed out connecting to session bus for GNOME backend")?
+    .context("failed to connect to session bus")?;
+    *guard = Some(CachedGnomeBus {
+        address: current_addr,
+        connection: connection.clone(),
+    });
+    Ok(connection)
+}
 
 pub fn probe_extension() -> BackendProbe {
     hydrate_session_bus_env();
@@ -64,21 +96,26 @@ pub fn probe_introspect() -> BackendProbe {
 pub async fn list_introspect_windows() -> Result<Vec<WindowInfo>> {
     hydrate_session_bus_env();
 
-    let connection = zbus::Connection::session()
-        .await
-        .context("failed to connect to session bus")?;
-    let proxy = Proxy::new(
-        &connection,
-        "org.gnome.Shell",
-        "/org/gnome/Shell/Introspect",
-        "org.gnome.Shell.Introspect",
+    let connection = gnome_session_connection().await?;
+    let proxy = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        Proxy::new(
+            &connection,
+            "org.gnome.Shell",
+            "/org/gnome/Shell/Introspect",
+            "org.gnome.Shell.Introspect",
+        ),
     )
     .await
+    .context("timed out creating GNOME Shell introspection proxy")?
     .context("failed to create GNOME Shell introspection proxy")?;
-    let windows: HashMap<u64, HashMap<String, OwnedValue>> = proxy
-        .call("GetWindows", &())
-        .await
-        .context("GNOME Shell GetWindows call failed")?;
+    let windows: HashMap<u64, HashMap<String, OwnedValue>> = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        proxy.call("GetWindows", &()),
+    )
+    .await
+    .context("GNOME Shell GetWindows call timed out")?
+    .context("GNOME Shell GetWindows call failed")?;
 
     let mut windows = windows
         .into_iter()
@@ -116,13 +153,16 @@ pub(crate) async fn extension_windows_stacked() -> Result<Vec<WindowInfo>> {
 async fn call_extension_json(method: &str) -> Result<String> {
     hydrate_session_bus_env();
 
-    let connection = zbus::Connection::session()
-        .await
-        .context("failed to connect to session bus")?;
+    let connection = gnome_session_connection().await?;
     let proxy = verified_extension_proxy(&connection).await?;
-    let json: String = proxy.call(method, &()).await.with_context(|| {
-        format!("computer-use-linux GNOME Shell extension {method} call failed")
-    })?;
+    let json: String = tokio::time::timeout(GNOME_DBUS_TIMEOUT, proxy.call(method, &()))
+        .await
+        .with_context(|| {
+            format!("computer-use-linux GNOME Shell extension {method} call timed out")
+        })?
+        .with_context(|| {
+            format!("computer-use-linux GNOME Shell extension {method} call failed")
+        })?;
     Ok(json)
 }
 
@@ -153,15 +193,16 @@ fn map_unknown_method(error: zbus::Error) -> anyhow::Error {
 pub async fn extension_monitor_layout() -> Result<Vec<MonitorInfo>> {
     hydrate_session_bus_env();
 
-    let connection = zbus::Connection::session()
-        .await
-        .context("failed to connect to session bus")?;
+    let connection = gnome_session_connection().await?;
     let proxy = verified_extension_proxy(&connection).await?;
-    let json: String = proxy
-        .call("GetMonitorLayout", &())
-        .await
-        .map_err(map_unknown_method)
-        .context("computer-use-linux GNOME Shell extension GetMonitorLayout call failed")?;
+    let json: String = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        proxy.call("GetMonitorLayout", &()),
+    )
+    .await
+    .context("computer-use-linux GNOME Shell extension GetMonitorLayout call timed out")?
+    .map_err(map_unknown_method)
+    .context("computer-use-linux GNOME Shell extension GetMonitorLayout call failed")?;
     serde_json::from_str(&json)
         .context("computer-use-linux GNOME Shell extension returned invalid monitor JSON")
 }
@@ -184,17 +225,18 @@ async fn extension_window_op<B: serde::Serialize + zbus::zvariant::DynamicType>(
 ) -> Result<String> {
     hydrate_session_bus_env();
 
-    let connection = zbus::Connection::session()
-        .await
-        .context("failed to connect to session bus")?;
+    let connection = gnome_session_connection().await?;
     let proxy = verified_extension_proxy(&connection).await?;
-    let (ok, message): (bool, String) = proxy
-        .call(method, body)
-        .await
-        .map_err(map_unknown_method)
-        .with_context(|| {
-            format!("computer-use-linux GNOME Shell extension {method} call failed")
-        })?;
+    let (ok, message): (bool, String) =
+        tokio::time::timeout(GNOME_DBUS_TIMEOUT, proxy.call(method, body))
+            .await
+            .with_context(|| {
+                format!("computer-use-linux GNOME Shell extension {method} call timed out")
+            })?
+            .map_err(map_unknown_method)
+            .with_context(|| {
+                format!("computer-use-linux GNOME Shell extension {method} call failed")
+            })?;
     if ok {
         Ok(message)
     } else {
@@ -205,18 +247,23 @@ async fn extension_window_op<B: serde::Serialize + zbus::zvariant::DynamicType>(
 pub(crate) async fn activate_extension_window(window_id: u64) -> Result<()> {
     hydrate_session_bus_env();
 
-    let connection = zbus::Connection::session()
-        .await
-        .context("failed to connect to session bus")?;
+    let connection = gnome_session_connection().await?;
     let proxy = verified_extension_proxy(&connection).await?;
-    let (ok, message): (bool, String) = proxy
-        .call("ActivateWindow", &(window_id))
-        .await
-        .with_context(|| {
-            format!(
-                "computer-use-linux GNOME Shell extension ActivateWindow failed for {window_id}"
-            )
-        })?;
+    let (ok, message): (bool, String) = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        proxy.call("ActivateWindow", &(window_id)),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "computer-use-linux GNOME Shell extension ActivateWindow timed out for {window_id}"
+        )
+    })?
+    .with_context(|| {
+        format!(
+            "computer-use-linux GNOME Shell extension ActivateWindow failed for {window_id}"
+        )
+    })?;
     if ok {
         Ok(())
     } else {
@@ -226,28 +273,42 @@ pub(crate) async fn activate_extension_window(window_id: u64) -> Result<()> {
 
 pub(crate) async fn verified_extension_proxy(connection: &zbus::Connection) -> Result<Proxy<'_>> {
     let owner = verified_extension_owner(connection).await?;
-    Proxy::new(
-        connection,
-        owner,
-        GNOME_SHELL_EXTENSION_OBJECT_PATH,
-        GNOME_SHELL_EXTENSION_SERVICE,
+    tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        Proxy::new(
+            connection,
+            owner,
+            GNOME_SHELL_EXTENSION_OBJECT_PATH,
+            GNOME_SHELL_EXTENSION_SERVICE,
+        ),
     )
     .await
+    .context("timed out creating verified computer-use-linux GNOME Shell extension proxy")?
     .context("failed to create verified computer-use-linux GNOME Shell extension proxy")
 }
 
 async fn verified_extension_owner(connection: &zbus::Connection) -> Result<OwnedUniqueName> {
-    let dbus = zbus::fdo::DBusProxy::new(connection)
-        .await
-        .context("failed to create session-bus identity proxy")?;
-    let extension_owner = dbus
-        .get_name_owner(BusName::try_from(GNOME_SHELL_EXTENSION_SERVICE)?)
-        .await
-        .context("failed to resolve the GNOME Shell extension bus owner")?;
-    let shell_owner = dbus
-        .get_name_owner(BusName::try_from(GNOME_SHELL_SERVICE)?)
-        .await
-        .context("failed to resolve the GNOME Shell bus owner")?;
+    let dbus = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        zbus::fdo::DBusProxy::new(connection),
+    )
+    .await
+    .context("timed out creating session-bus identity proxy")?
+    .context("failed to create session-bus identity proxy")?;
+    let extension_owner = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        dbus.get_name_owner(BusName::try_from(GNOME_SHELL_EXTENSION_SERVICE)?),
+    )
+    .await
+    .context("timed out resolving the GNOME Shell extension bus owner")?
+    .context("failed to resolve the GNOME Shell extension bus owner")?;
+    let shell_owner = tokio::time::timeout(
+        GNOME_DBUS_TIMEOUT,
+        dbus.get_name_owner(BusName::try_from(GNOME_SHELL_SERVICE)?),
+    )
+    .await
+    .context("timed out resolving the GNOME Shell bus owner")?
+    .context("failed to resolve the GNOME Shell bus owner")?;
     ensure_extension_owner_matches_shell(extension_owner.as_str(), shell_owner.as_str())?;
     Ok(extension_owner)
 }
@@ -381,6 +442,8 @@ fn gdbus_call_check(
     command.args([
         "call",
         "--session",
+        "--timeout",
+        "2",
         "--dest",
         destination,
         "--object-path",
@@ -393,7 +456,11 @@ fn gdbus_call_check(
 }
 
 fn run_probe_command(mut command: Command) -> ProbeCheck {
-    match command.output() {
+    match command_runner::output_blocking_with_timeout(
+        &mut command,
+        "probe GNOME D-Bus",
+        GNOME_DBUS_TIMEOUT,
+    ) {
         Ok(output) if output.status.success() => ProbeCheck {
             ok: true,
             detail: String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -408,7 +475,7 @@ fn run_probe_command(mut command: Command) -> ProbeCheck {
         }
         Err(error) => ProbeCheck {
             ok: false,
-            detail: error.to_string(),
+            detail: format!("{error:#}"),
         },
     }
 }

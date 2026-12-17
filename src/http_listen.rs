@@ -53,15 +53,18 @@ pub(crate) fn read_private_token_file(path: &Path) -> Result<String> {
         );
     }
     let expected_uid = unsafe { libc::geteuid() };
-    if meta.uid() != expected_uid {
+    let mode = meta.mode() & 0o777;
+    let is_owner = meta.uid() == expected_uid;
+    let is_root_readonly = meta.uid() == 0 && mode == 0o400;
+    if !is_owner && !is_root_readonly {
         anyhow::bail!(
-            "{FILE_VAR} ({}) is owned by uid {} (expected {})",
+            "{FILE_VAR} ({}) is owned by uid {} with mode {:04o} (expected uid {} or root-owned 0400)",
             path.display(),
             meta.uid(),
+            mode,
             expected_uid
         );
     }
-    let mode = meta.mode() & 0o777;
     if mode & 0o077 != 0 {
         anyhow::bail!(
             "{FILE_VAR} ({}) has overly permissive mode {mode:04o}; expected 0600 or 0400 (not group/world accessible)",

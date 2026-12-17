@@ -199,16 +199,29 @@ pub fn resolve_window_target<'a>(
     }
 
     if let Some(title) = normalized_target(target.title.as_deref()) {
-        let title_lower = title.to_ascii_lowercase();
-        if let Some(window) = windows.iter().find(|window| {
-            window
-                .title
-                .as_deref()
-                .is_some_and(|value| value.to_ascii_lowercase().contains(&title_lower))
-        }) {
-            return Ok(window);
+        let exact_matches = windows
+            .iter()
+            .filter(|window| {
+                window
+                    .title
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&title))
+            })
+            .collect::<Vec<_>>();
+        if !exact_matches.is_empty() {
+            return unique_window_match(exact_matches, &format!("title {title}"));
         }
-        bail!("No window title contained {title}.");
+        let title_lower = title.to_ascii_lowercase();
+        let matches = windows
+            .iter()
+            .filter(|window| {
+                window
+                    .title
+                    .as_deref()
+                    .is_some_and(|value| value.to_ascii_lowercase().contains(&title_lower))
+            })
+            .collect::<Vec<_>>();
+        return unique_window_match(matches, &format!("title {title}"));
     }
 
     bail!("Pass window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd to target a window.");
@@ -324,7 +337,7 @@ fn terminal_process_matches_command(
         .to_ascii_lowercase()
         .contains(command_lower)
         || process
-            .command_line
+            .matching_command_line()
             .to_ascii_lowercase()
             .contains(command_lower)
 }
@@ -506,5 +519,55 @@ mod tests {
 
         assert_eq!(focused.map(|window| window.window_id), Some(2));
         assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn title_target_prefers_exact_case_insensitive_and_rejects_ambiguous_substrings() {
+        let make = |id: u64, title: &str| WindowInfo {
+            title: Some(title.to_string()),
+            ..focused_test_window(id)
+        };
+        let windows = vec![
+            make(1, "Notes — Editor"),
+            make(2, "Notes"),
+            make(3, "Meeting Notes"),
+        ];
+
+        // Exact case-insensitive match wins uniquely over substring matches.
+        let exact = resolve_window_target(
+            &windows,
+            &WindowTarget {
+                title: Some("notes".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("exact match should resolve uniquely");
+        assert_eq!(exact.window_id, 2);
+
+        // Ambiguous substring matches with no exact match must fail instead of
+        // silently picking the first window.
+        let ambiguous = resolve_window_target(
+            &windows,
+            &WindowTarget {
+                title: Some("ote".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("ambiguous substring title must be rejected");
+        assert!(
+            format!("{ambiguous:#}").contains("matched multiple windows"),
+            "{ambiguous:#}"
+        );
+
+        // Duplicate exact titles must also be rejected as ambiguous.
+        let dup_windows = vec![make(10, "Terminal"), make(11, "terminal")];
+        assert!(resolve_window_target(
+            &dup_windows,
+            &WindowTarget {
+                title: Some("Terminal".to_string()),
+                ..Default::default()
+            },
+        )
+        .is_err());
     }
 }

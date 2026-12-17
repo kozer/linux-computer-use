@@ -1,7 +1,7 @@
 use crate::{
     command_runner,
     diagnostics::hydrate_session_bus_env,
-    ei_input::{DeviceKind, EiInput, Input},
+    ei_input::{DeviceKind, EiInput, EiSendError, Input},
 };
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
@@ -183,6 +183,124 @@ pub struct PortalKeyboardSession {
     /// alive for restoration.
     always_close_on_cleanup: bool,
     closed_by_release_cleanup: Arc<AtomicBool>,
+    retired_by_release_cleanup: Arc<AtomicBool>,
+}
+
+/// How far a portal input operation got before failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortalInputProgress {
+    /// No event was dispatched to the portal or EIS peer; safe to retry on a
+    /// fresh session (or fall back) if the session is definitively gone.
+    NotSent,
+    /// At least one event was already dispatched before the failure; must not
+    /// be retried or replayed through another backend.
+    Partial { events_sent: usize },
+    /// An event was dispatched and its outcome is unknown (e.g. D-Bus timeout /
+    /// NoReply or transport error); must not be retried or replayed.
+    Unknown,
+}
+
+#[derive(Debug)]
+pub(crate) struct PortalInputError {
+    pub(crate) progress: PortalInputProgress,
+    pub(crate) session_gone: bool,
+    pub(crate) source: anyhow::Error,
+}
+
+impl std::fmt::Display for PortalInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rendered = format!("{:#}", self.source);
+        match self.progress {
+            PortalInputProgress::NotSent => f.write_str(&rendered),
+            PortalInputProgress::Partial { events_sent } => {
+                if rendered.contains("re-observe") || rendered.contains("may have") {
+                    f.write_str(&rendered)
+                } else {
+                    write!(
+                        f,
+                        "{rendered}; {events_sent} input event(s) may already have been sent — re-observe before retrying"
+                    )
+                }
+            }
+            PortalInputProgress::Unknown => {
+                if rendered.contains("re-observe") || rendered.contains("may have") {
+                    f.write_str(&rendered)
+                } else {
+                    write!(
+                        f,
+                        "{rendered}; input may already have run — re-observe before retrying"
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for PortalInputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn portal_not_sent_error(source: anyhow::Error, session_gone: bool) -> anyhow::Error {
+    anyhow::Error::new(PortalInputError {
+        progress: PortalInputProgress::NotSent,
+        session_gone,
+        source,
+    })
+}
+
+fn classify_portal_dispatch_error(error: anyhow::Error, events_sent: usize) -> anyhow::Error {
+    if error.is::<PortalInputError>() {
+        return error;
+    }
+    let mut session_gone = false;
+    let mut definitely_not_sent = false;
+    for cause in error.chain() {
+        if let Some(ei_err) = cause.downcast_ref::<EiSendError>() {
+            session_gone = ei_err.is_session_gone();
+            definitely_not_sent = ei_err.is_not_sent();
+            break;
+        }
+        if let Some(zbus_err) = cause.downcast_ref::<zbus::Error>() {
+            match zbus_err {
+                zbus::Error::MethodError(name, _, _) => match name.as_str() {
+                    "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown" => {
+                        session_gone = true;
+                        definitely_not_sent = true;
+                    }
+                    "org.freedesktop.DBus.Error.NoReply" => {
+                        session_gone = false;
+                        definitely_not_sent = false;
+                    }
+                    _ => {
+                        session_gone = false;
+                        definitely_not_sent = false;
+                    }
+                },
+                zbus::Error::InputOutput(_) => {
+                    session_gone = true;
+                    definitely_not_sent = false;
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+    let progress = if events_sent > 0 {
+        PortalInputProgress::Partial { events_sent }
+    } else if definitely_not_sent {
+        PortalInputProgress::NotSent
+    } else {
+        PortalInputProgress::Unknown
+    };
+    anyhow::Error::new(PortalInputError {
+        progress,
+        session_gone,
+        source: error,
+    })
 }
 
 /// The server's cross-backend input lock, held by a portal release guard so
@@ -402,8 +520,10 @@ struct KeyboardReleaseGuard {
     input_guard: Option<OwnedMutexGuard<()>>,
     operation_guard: Option<InputOperationGuard>,
     valid: Arc<AtomicBool>,
+    closed_tx: Arc<tokio::sync::watch::Sender<bool>>,
     always_close_on_cleanup: bool,
     closed_by_release_cleanup: Arc<AtomicBool>,
+    retired_by_release_cleanup: Arc<AtomicBool>,
 }
 
 struct PortalSessionCleanup {
@@ -453,7 +573,7 @@ impl std::error::Error for GnomeEisStartupFailure {}
 async fn start_portal_pointer_session_inner(try_gnome_eis: bool) -> Result<PortalPointerSession> {
     hydrate_session_bus_env();
 
-    let connection = Connection::session()
+    let connection = crate::diagnostics::session_dbus_connection(None)
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
     let persistence = remote_desktop_persistence(&connection).await;
@@ -565,7 +685,7 @@ fn normalize_eis_streams(streams: &mut [PortalStream], layout: Option<&[LogicalM
 pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     hydrate_session_bus_env();
 
-    let connection = Connection::session()
+    let connection = crate::diagnostics::session_dbus_connection(None)
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
     let persistence = remote_desktop_persistence(&connection).await;
@@ -597,6 +717,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
         _closed_watcher: closed_watcher,
         always_close_on_cleanup: true,
         closed_by_release_cleanup: Arc::new(AtomicBool::new(false)),
+        retired_by_release_cleanup: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -971,11 +1092,18 @@ pub(crate) async fn click(
         session.ei.clone(),
         session.streams.clone(),
     )
-    .await?;
+    .await
+    .map_err(|error| portal_not_sent_error(error, false))?;
     let result: Result<()> = async {
         let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
-        let (stream_id, x, y) = session.map_absolute_point(x, y)?;
-        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
+        let (stream_id, x, y) = session
+            .map_absolute_point(x, y)
+            .map_err(|error| portal_not_sent_error(error, false))?;
+        let mut events_sent = 0usize;
+        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y)
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+        events_sent += 1;
         for _ in 0..click_count.max(1) {
             release_guard.arm(button.evdev_code());
             notify_pointer_button(
@@ -984,7 +1112,9 @@ pub(crate) async fn click(
                 button.evdev_code(),
                 POINTER_BUTTON_PRESSED,
             )
-            .await?;
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             tokio::time::sleep(Duration::from_millis(35)).await;
             notify_pointer_button(
                 &proxy,
@@ -992,7 +1122,9 @@ pub(crate) async fn click(
                 button.evdev_code(),
                 POINTER_BUTTON_RELEASED,
             )
-            .await?;
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             release_guard.disarm();
         }
         Ok(())
@@ -1023,16 +1155,24 @@ pub async fn scroll(
         session.ei.clone(),
         session.streams.clone(),
     )
-    .await?;
+    .await
+    .map_err(|error| portal_not_sent_error(error, false))?;
     let result: Result<()> = async {
+        let mut events_sent = 0usize;
         if let Some((x, y)) = target_point {
-            let (stream_id, x, y) = session.map_absolute_point(x, y)?;
+            let (stream_id, x, y) = session
+                .map_absolute_point(x, y)
+                .map_err(|error| portal_not_sent_error(error, false))?;
             notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y)
-                .await?;
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
         }
 
         let (axis, steps) = portal_scroll_axis_steps(direction, steps, portal_scroll_polarity());
-        notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps).await
+        notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps)
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))
     }
     .await;
     if let Err(ref error) = result {
@@ -1125,20 +1265,27 @@ pub(crate) async fn drag(
         session.ei.clone(),
         session.streams.clone(),
     )
-    .await?;
+    .await
+    .map_err(|error| portal_not_sent_error(error, false))?;
     let result: Result<()> = async {
         let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
         let start = (start_x, start_y);
-        let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
+        let (start_stream, start_x, start_y) = session
+            .map_absolute_point(start_x, start_y)
+            .map_err(|error| portal_not_sent_error(error, false))?;
         // Endpoints must be shared. Intermediate motion may cross a monitor gap;
         // project it onto the nearest shared stream instead of cancelling consent.
-        session.map_absolute_point(end_x, end_y)?;
+        session
+            .map_absolute_point(end_x, end_y)
+            .map_err(|error| portal_not_sent_error(error, false))?;
         let points = crate::pointer_path::drag_points(start, (end_x, end_y))
             .map(|point| {
                 drag_point_on_shared_stream(&session.streams, point)
                     .context("remote desktop portal has no usable stream for drag motion")
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| portal_not_sent_error(error, false))?;
+        let mut events_sent = 0usize;
         notify_pointer_motion_absolute(
             &proxy,
             &session.session_handle,
@@ -1146,7 +1293,9 @@ pub(crate) async fn drag(
             start_x,
             start_y,
         )
-        .await?;
+        .await
+        .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+        events_sent += 1;
         release_guard.arm(BTN_LEFT);
         notify_pointer_button(
             &proxy,
@@ -1154,10 +1303,15 @@ pub(crate) async fn drag(
             BTN_LEFT,
             POINTER_BUTTON_PRESSED,
         )
-        .await?;
+        .await
+        .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+        events_sent += 1;
         tokio::time::sleep(Duration::from_millis(35)).await;
         for (stream, x, y) in points {
-            notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y).await?;
+            notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y)
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             tokio::time::sleep(crate::pointer_path::drag_step_delay()).await;
         }
         notify_pointer_button(
@@ -1166,7 +1320,8 @@ pub(crate) async fn drag(
             BTN_LEFT,
             POINTER_BUTTON_RELEASED,
         )
-        .await?;
+        .await
+        .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
         release_guard.disarm();
         Ok(())
     }
@@ -1186,14 +1341,23 @@ pub(crate) async fn type_text_with_keysyms(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
-    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
+    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new())
+        .await
+        .map_err(|error| portal_not_sent_error(error, false))?;
     let result: Result<()> = async {
         let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
+        let mut events_sent = 0usize;
         for keysym in keysyms {
             release_guard.push(PortalKey::Keysym(*keysym));
-            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
+            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED)
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             tokio::time::sleep(Duration::from_millis(5)).await;
-            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED).await?;
+            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED)
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             release_guard.pop();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1235,20 +1399,35 @@ pub(crate) async fn press_key_chord(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
-    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
+    let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new())
+        .await
+        .map_err(|error| portal_not_sent_error(error, false))?;
     let result: Result<()> = async {
         let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
+        let mut events_sent = 0usize;
         for modifier in modifiers {
             release_guard.push(*modifier);
-            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED)
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
         }
         release_guard.push(key);
-        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_PRESSED).await?;
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_PRESSED)
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+        events_sent += 1;
         tokio::time::sleep(Duration::from_millis(35)).await;
-        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED)
+            .await
+            .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+        events_sent += 1;
         release_guard.pop();
         for modifier in modifiers.iter().rev() {
-            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED)
+                .await
+                .map_err(|error| classify_portal_dispatch_error(error, events_sent))?;
+            events_sent += 1;
             release_guard.pop();
         }
         Ok(())
@@ -1335,8 +1514,10 @@ impl KeyboardReleaseGuard {
             input_guard: Some(input_guard),
             operation_guard: Some(operation_guard),
             valid: Arc::clone(&session.valid),
+            closed_tx: Arc::clone(&session.closed_tx),
             always_close_on_cleanup: session.always_close_on_cleanup,
             closed_by_release_cleanup: Arc::clone(&session.closed_by_release_cleanup),
+            retired_by_release_cleanup: Arc::clone(&session.retired_by_release_cleanup),
         }
     }
 
@@ -1390,12 +1571,15 @@ impl Drop for KeyboardReleaseGuard {
             return;
         }
         self.valid.store(false, Ordering::Release);
+        self.retired_by_release_cleanup
+            .store(true, Ordering::Release);
         let connection = self.connection.clone();
         let ei = self.ei.clone();
         let session_handle = self.session_handle.clone();
         let pressed = std::mem::take(&mut self.pressed);
         let always_close_on_cleanup = self.always_close_on_cleanup;
         let closed_by_release_cleanup = Arc::clone(&self.closed_by_release_cleanup);
+        let closed_tx = Arc::clone(&self.closed_tx);
         spawn_release_cleanup(input_guard, operation_guard, async move {
             let released_all = tokio::time::timeout(RELEASE_TIMEOUT, async {
                 let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await else {
@@ -1416,6 +1600,7 @@ impl Drop for KeyboardReleaseGuard {
             .unwrap_or_default();
             if always_close_on_cleanup || !released_all {
                 closed_by_release_cleanup.store(true, Ordering::Release);
+                closed_tx.send_replace(true);
                 let _ = tokio::time::timeout(
                     RELEASE_TIMEOUT,
                     close_portal_session(&connection, &session_handle),
@@ -1444,11 +1629,11 @@ fn spawn_release_cleanup<F>(
 
 impl PortalPointerSession {
     pub(crate) fn is_valid(&self) -> bool {
-        self.valid.load(Ordering::Acquire)
+        self.valid.load(Ordering::Acquire) && self.ei.as_ref().is_none_or(EiInput::is_alive)
     }
 
     pub(crate) fn invalidate_and_close(&self) {
-        let _ = self.closed_tx.send(true);
+        self.closed_tx.send_replace(true);
         invalidate_and_close(&self.valid, &self.connection, &self.session_handle);
     }
 
@@ -1467,7 +1652,11 @@ impl PortalPointerSession {
 
     fn ensure_valid(&self) -> Result<()> {
         if !self.is_valid() {
-            bail!("remote desktop portal pointer session is no longer valid");
+            self.invalidate_and_close();
+            return Err(portal_not_sent_error(
+                anyhow::anyhow!("remote desktop portal pointer session is no longer valid"),
+                true,
+            ));
         }
         Ok(())
     }
@@ -1484,16 +1673,23 @@ impl PortalPointerSession {
         let expected = self
             .desktop_layout
             .as_deref()
-            .context("remote desktop portal session has no authoritative monitor layout")?;
+            .context("remote desktop portal session has no authoritative monitor layout")
+            .map_err(|error| portal_not_sent_error(error, false))?;
         let current = if self.layout_from_kwin {
             kwin_desktop_layout().await
         } else {
             logical_desktop_layout().await
         }
-        .context("could not revalidate the current monitor layout")?;
+        .context("could not revalidate the current monitor layout")
+        .map_err(|error| portal_not_sent_error(error, false))?;
         if !same_monitor_layout(expected, &current) {
             self.invalidate_and_close();
-            bail!("desktop monitor layout changed after the remote desktop portal session started");
+            return Err(portal_not_sent_error(
+                anyhow::anyhow!(
+                    "desktop monitor layout changed after the remote desktop portal session started"
+                ),
+                false,
+            ));
         }
         Ok(())
     }
@@ -1537,11 +1733,15 @@ impl PortalPointerSession {
 
 impl PortalKeyboardSession {
     pub(crate) fn is_valid(&self) -> bool {
-        self.valid.load(Ordering::Acquire)
+        self.valid.load(Ordering::Acquire) && self.ei.as_ref().is_none_or(EiInput::is_alive)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed_tx.borrow()
     }
 
     pub(crate) fn invalidate_and_close(&self) {
-        let _ = self.closed_tx.send(true);
+        self.closed_tx.send_replace(true);
         invalidate_and_close(&self.valid, &self.connection, &self.session_handle);
     }
 
@@ -1566,9 +1766,17 @@ impl PortalKeyboardSession {
         self.closed_by_release_cleanup.load(Ordering::Acquire)
     }
 
+    pub(crate) fn was_retired_by_release_cleanup(&self) -> bool {
+        self.retired_by_release_cleanup.load(Ordering::Acquire)
+    }
+
     fn ensure_valid(&self) -> Result<()> {
         if !self.is_valid() {
-            bail!("remote desktop portal keyboard session is no longer valid");
+            self.invalidate_and_close();
+            return Err(portal_not_sent_error(
+                anyhow::anyhow!("remote desktop portal keyboard session is no longer valid"),
+                true,
+            ));
         }
         Ok(())
     }
@@ -2823,19 +3031,36 @@ async fn screencast_proxy(connection: &Connection) -> Result<Proxy<'_>> {
 }
 
 pub(crate) fn is_portal_session_gone_error(error: &anyhow::Error) -> bool {
+    if let Some(input_error) = error.downcast_ref::<PortalInputError>() {
+        return input_error.session_gone;
+    }
     for cause in error.chain() {
+        if let Some(ei_err) = cause.downcast_ref::<EiSendError>() {
+            return ei_err.is_session_gone();
+        }
         if let Some(zbus::Error::MethodError(name, _, _)) = cause.downcast_ref::<zbus::Error>() {
             if matches!(
                 name.as_str(),
                 "org.freedesktop.DBus.Error.UnknownObject"
-                    | "org.freedesktop.DBus.Error.NoReply"
                     | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown"
             ) {
                 return true;
             }
         }
     }
     false
+}
+
+/// True only when a portal input operation failed with a definitively gone
+/// session BEFORE any input event was dispatched, making a fresh-session retry
+/// safe against duplicate input.
+pub(crate) fn can_retry_portal_input_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PortalInputError>()
+        .is_some_and(|input_error| {
+            input_error.session_gone && input_error.progress == PortalInputProgress::NotSent
+        })
 }
 
 async fn portal_service_owner(connection: &Connection) -> Option<OwnedUniqueName> {
@@ -2901,11 +3126,11 @@ async fn spawn_session_closed_watcher(
                 continue;
             }
             valid.store(false, Ordering::Release);
-            let _ = tx.send(true);
+            tx.send_replace(true);
             return;
         }
         valid.store(false, Ordering::Release);
-        let _ = tx.send(true);
+        tx.send_replace(true);
     });
     (closed_tx, Some(Arc::new(AbortOnDrop(task.abort_handle()))))
 }
@@ -4674,29 +4899,96 @@ mod tests {
     }
 
     #[test]
-    fn session_gone_error_matches_unknown_object_and_no_reply() {
+    fn session_gone_error_rejects_no_reply_and_distinguishes_progress() {
         let unknown = anyhow::Error::new(zbus::Error::MethodError(
             zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.UnknownObject")
                 .unwrap(),
             Some("no such session".into()),
-            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
         ))
         .context("wrapped");
+        let name_has_no_owner = anyhow::Error::new(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NameHasNoOwner")
+                .unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        ));
         let no_reply = anyhow::Error::new(zbus::Error::MethodError(
             zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NoReply").unwrap(),
             None,
-            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
         ));
         let other = anyhow::Error::new(zbus::Error::MethodError(
             zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
                 .unwrap(),
             None,
-            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+            zbus::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
         ));
         assert!(is_portal_session_gone_error(&unknown));
-        assert!(is_portal_session_gone_error(&no_reply));
+        assert!(is_portal_session_gone_error(&name_has_no_owner));
+        assert!(
+            !is_portal_session_gone_error(&no_reply),
+            "NoReply is a D-Bus timeout whose call may have run"
+        );
         assert!(!is_portal_session_gone_error(&other));
-        assert!(!is_portal_session_gone_error(&anyhow::anyhow!("plain error")));
+        assert!(!is_portal_session_gone_error(&anyhow::anyhow!(
+            "plain error"
+        )));
+
+        // H1: only definitive session-gone BEFORE any event was sent may be retried.
+        let not_sent = classify_portal_dispatch_error(unknown, 0);
+        assert!(is_portal_session_gone_error(&not_sent));
+        assert!(can_retry_portal_input_error(&not_sent));
+
+        // Partial progress with UnknownObject still marks session gone, but MUST NOT retry.
+        let partial = classify_portal_dispatch_error(name_has_no_owner, 2);
+        assert!(is_portal_session_gone_error(&partial));
+        assert!(!can_retry_portal_input_error(&partial));
+        assert!(
+            format!("{partial:#}").contains("re-observe"),
+            "partial error must warn caller to re-observe: {partial:#}"
+        );
+
+        // NoReply is Unknown progress and MUST NOT retry.
+        let no_reply_classified = classify_portal_dispatch_error(no_reply, 0);
+        assert!(!is_portal_session_gone_error(&no_reply_classified));
+        assert!(!can_retry_portal_input_error(&no_reply_classified));
+        assert!(
+            format!("{no_reply_classified:#}").contains("re-observe"),
+            "NoReply error must warn caller to re-observe: {no_reply_classified:#}"
+        );
+
+        // Dead EIS worker before any event was sent is NotSent + session_gone (safe to retry).
+        let ei_closed_first =
+            classify_portal_dispatch_error(anyhow::Error::new(EiSendError::WorkerClosed), 0);
+        assert!(is_portal_session_gone_error(&ei_closed_first));
+        assert!(can_retry_portal_input_error(&ei_closed_first));
+
+        // Dead EIS worker after an event was sent is Partial + session_gone (must NOT retry).
+        let ei_closed_mid =
+            classify_portal_dispatch_error(anyhow::Error::new(EiSendError::WorkerClosed), 1);
+        assert!(is_portal_session_gone_error(&ei_closed_mid));
+        assert!(!can_retry_portal_input_error(&ei_closed_mid));
+
+        // Recoverable EIS refusal (paused device / out-of-region) is NOT session-gone.
+        let ei_paused = classify_portal_dispatch_error(
+            anyhow::Error::new(EiSendError::NotEmitted("paused".into())),
+            0,
+        );
+        assert!(!is_portal_session_gone_error(&ei_paused));
+        assert!(!can_retry_portal_input_error(&ei_paused));
     }
 
     #[tokio::test]

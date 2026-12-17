@@ -508,7 +508,119 @@ fn capability_map_with_portal_keyboard(
     }
 }
 
-static RESOLVED_SESSION_ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
+#[derive(Default)]
+struct SessionEnvCache {
+    resolved: HashMap<String, String>,
+    /// Snapshot of `desktop_environment()` when `complete` was achieved so
+    /// environment changes (e.g. a new `DISPLAY` or removed desktop vars)
+    /// trigger re-discovery while unchanged environments reuse the cache.
+    env_snapshot: Option<HashMap<String, String>>,
+    /// True once discovery succeeded AND found a complete graphical session
+    /// (DBUS_SESSION_BUS_ADDRESS plus at least one of WAYLAND_DISPLAY / DISPLAY).
+    complete: bool,
+}
+
+static RESOLVED_SESSION_ENV: OnceLock<Mutex<SessionEnvCache>> = OnceLock::new();
+
+fn session_env_cache() -> &'static Mutex<SessionEnvCache> {
+    RESOLVED_SESSION_ENV.get_or_init(|| Mutex::new(SessionEnvCache::default()))
+}
+
+fn is_complete_session_env(
+    resolved: &HashMap<String, String>,
+    systemd_discovery_succeeded: bool,
+) -> bool {
+    let has = |key: &str| resolved.get(key).is_some_and(|v| !v.trim().is_empty());
+    let has_bus = has("DBUS_SESSION_BUS_ADDRESS");
+    let has_display = has("WAYLAND_DISPLAY") || has("DISPLAY");
+    systemd_discovery_succeeded && has_bus && has_display
+}
+
+/// Read an environment variable, consulting both the process environment and
+/// the discovered session environment map (for cases where multi-threading
+/// prevented mutating process env via `env::set_var`).
+pub(crate) fn session_env_var(key: &str) -> Option<String> {
+    if let Some(value) = env_var(key) {
+        return Some(value);
+    }
+    let cache = session_env_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .resolved
+        .get(key)
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
+}
+
+/// Apply discovered session environment variables to a `std::process::Command`
+/// without overriding process env or explicit `.env`/`.env_remove` settings.
+pub(crate) fn apply_resolved_session_env_std(command: &mut std::process::Command) {
+    let resolved = {
+        let cache = session_env_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.resolved.is_empty() {
+            return;
+        }
+        cache.resolved.clone()
+    };
+    let explicit: std::collections::HashSet<std::ffi::OsString> =
+        command.get_envs().map(|(k, _)| k.to_os_string()).collect();
+    for (key, value) in &resolved {
+        let key_os = std::ffi::OsStr::new(key);
+        if !explicit.contains(key_os) && env::var_os(key_os).is_none() {
+            command.env(key, value);
+        }
+    }
+}
+
+/// Apply discovered session environment variables to a `tokio::process::Command`
+/// without overriding process env or explicit `.env`/`.env_remove` settings.
+pub(crate) fn apply_resolved_session_env_tokio(command: &mut tokio::process::Command) {
+    let resolved = {
+        let cache = session_env_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.resolved.is_empty() {
+            return;
+        }
+        cache.resolved.clone()
+    };
+    let explicit: std::collections::HashSet<std::ffi::OsString> = command
+        .as_std()
+        .get_envs()
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for (key, value) in &resolved {
+        let key_os = std::ffi::OsStr::new(key);
+        if !explicit.contains(key_os) && env::var_os(key_os).is_none() {
+            command.env(key, value);
+        }
+    }
+}
+
+/// Open a session D-Bus connection consulting both process env and the
+/// discovered `DBUS_SESSION_BUS_ADDRESS`, with an optional per-method timeout.
+pub(crate) async fn session_dbus_connection(
+    method_timeout: Option<std::time::Duration>,
+) -> zbus::Result<zbus::Connection> {
+    hydrate_session_bus_env();
+    let builder = if env_var("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        if let Some(address) = session_env_var("DBUS_SESSION_BUS_ADDRESS") {
+            zbus::connection::Builder::address(address.as_str())?
+        } else {
+            zbus::connection::Builder::session()?
+        }
+    } else {
+        zbus::connection::Builder::session()?
+    };
+    let builder = match method_timeout {
+        Some(timeout) => builder.method_timeout(timeout),
+        None => builder,
+    };
+    builder.build().await
+}
 
 fn process_thread_count() -> Option<usize> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
@@ -524,35 +636,42 @@ fn is_single_threaded() -> bool {
     process_thread_count() == Some(1)
 }
 
-/// Resolve and apply desktop/session environment variables once at process
-/// startup while strictly single-threaded, caching both positive and negative
-/// results so subsequent calls to [`hydrate_session_bus_env`] never mutate the
-/// process environment or re-run blocking discovery.
+/// Resolve and apply desktop/session environment variables at process startup
+/// while strictly single-threaded. Only marks discovery complete when a full
+/// graphical session (bus + display + systemd discovery) was found, so a server
+/// started before the graphical session can still re-resolve later.
 pub fn init_session_bus_env_at_startup() {
-    let _ = RESOLVED_SESSION_ENV.get_or_init(|| {
-        let mut resolved = resolve_desktop_environment_map().0;
-        if is_single_threaded() {
-            apply_resolved_environment(&resolved);
-            resolved = desktop_environment();
-        }
-        resolved
-    });
+    let (mut resolved, systemd_discovery_succeeded) = resolve_desktop_environment_map();
+    if is_single_threaded() {
+        apply_resolved_environment(&resolved);
+        resolved = desktop_environment();
+    }
+    let complete = is_complete_session_env(&resolved, systemd_discovery_succeeded);
+    let snapshot = complete.then(desktop_environment);
+    let mut cache = session_env_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.resolved = resolved;
+    cache.complete = complete;
+    cache.env_snapshot = snapshot;
 }
 
 pub fn hydrate_session_bus_env() {
-    if RESOLVED_SESSION_ENV.get().is_some() {
-        return;
-    }
-
-    static HYDRATED_ENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-    let mut hydrated = HYDRATED_ENV
+    static HYDRATE_LOCK: Mutex<()> = Mutex::new(());
+    let _hydrate_guard = HYDRATE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let current = desktop_environment();
-    if hydrated.as_ref() == Some(&current) {
-        return;
+    {
+        let cache = session_env_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.complete && cache.env_snapshot.as_ref() == Some(&current) {
+            return;
+        }
     }
-    let (resolved, systemd_discovery_succeeded) = resolve_desktop_environment_map();
+
+    let (mut resolved, systemd_discovery_succeeded) = resolve_desktop_environment_map();
     // Avoid `env::set_var` data races when worker threads (tokio blocking pool,
     // EIS, evdev) are already running. Allow single-threaded callers (and
     // single-test `--test-threads=1` runners where libtest's main thread is
@@ -560,14 +679,16 @@ pub fn hydrate_session_bus_env() {
     let safe_to_mutate_env = process_thread_count().is_some_and(|n| n <= 2);
     if safe_to_mutate_env {
         apply_resolved_environment(&resolved);
-    } else {
-        let _ = RESOLVED_SESSION_ENV.set(resolved);
-        return;
+        resolved = desktop_environment();
     }
-    let current = desktop_environment();
-    if systemd_discovery_succeeded {
-        *hydrated = Some(current);
-    }
+    let complete = is_complete_session_env(&resolved, systemd_discovery_succeeded);
+    let snapshot = complete.then(desktop_environment);
+    let mut cache = session_env_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.resolved = resolved;
+    cache.complete = complete;
+    cache.env_snapshot = snapshot;
 }
 
 fn resolve_desktop_environment_map() -> (HashMap<String, String>, bool) {
@@ -3409,5 +3530,57 @@ pub(crate) mod tests {
             capabilities.preferred.window_control.as_deref(),
             Some(NIRI_BACKEND)
         );
+    }
+
+    #[test]
+    fn incomplete_session_env_is_not_cached_as_complete_and_resolved_map_is_consulted() {
+        let mut partial = HashMap::new();
+        partial.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            "unix:path=/run/user/1000/bus".to_string(),
+        );
+        // Missing display var -> incomplete even if systemd succeeded.
+        assert!(!is_complete_session_env(&partial, true));
+
+        let mut with_display = partial.clone();
+        with_display.insert("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string());
+        // Systemd discovery failed -> still incomplete so we keep retrying later.
+        assert!(!is_complete_session_env(&with_display, false));
+        // Complete only when systemd succeeded AND bus + display are present.
+        assert!(is_complete_session_env(&with_display, true));
+
+        // Verify resolved cache is consulted by `session_env_var` and
+        // `apply_resolved_session_env_std` without clobbering explicit command overrides.
+        let key = "CUL_TEST_SYNTHETIC_SESSION_VAR";
+        {
+            let mut cache = session_env_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.resolved.insert(key.to_string(), "from-cache".to_string());
+        }
+        assert_eq!(session_env_var(key).as_deref(), Some("from-cache"));
+
+        let mut cmd = std::process::Command::new("true");
+        apply_resolved_session_env_std(&mut cmd);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == key && v == Some(std::ffi::OsStr::new("from-cache"))),
+            "child command must receive cached session env vars"
+        );
+
+        let mut explicit_cmd = std::process::Command::new("true");
+        explicit_cmd.env_remove(key);
+        apply_resolved_session_env_std(&mut explicit_cmd);
+        assert!(
+            explicit_cmd
+                .get_envs()
+                .any(|(k, v)| k == key && v.is_none()),
+            "explicit env_remove on child command must be preserved"
+        );
+
+        let mut cache = session_env_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.resolved.remove(key);
     }
 }

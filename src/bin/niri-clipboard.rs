@@ -113,7 +113,34 @@ fn main() -> Result<()> {
                     }
                     let mut status_buf = Vec::new();
                     let mut chunk = [0u8; 512];
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut timed_out = false;
                     loop {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            timed_out = true;
+                            break;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: read_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                        // SAFETY: pfd points to one valid pollfd for read_fd.
+                        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                        if ready == 0 {
+                            timed_out = true;
+                            break;
+                        }
+                        if ready < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
                         // SAFETY: chunk is a valid writable buffer.
                         let n = unsafe {
                             libc::read(
@@ -142,8 +169,32 @@ fn main() -> Result<()> {
                         libc::close(read_fd);
                     }
                     let mut wstatus: libc::c_int = 0;
-                    unsafe {
-                        libc::waitpid(pid, &mut wstatus, 0);
+                    if timed_out {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                    let wait_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    loop {
+                        let waited = unsafe { libc::waitpid(pid, &mut wstatus, libc::WNOHANG) };
+                        if waited != 0 {
+                            break;
+                        }
+                        if std::time::Instant::now() >= wait_deadline {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                                libc::waitpid(pid, &mut wstatus, libc::WNOHANG);
+                            }
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    if timed_out {
+                        eprintln!(
+                            "niri-clipboard background helper timed out before claiming selection"
+                        );
+                        unsafe { libc::_exit(1) };
                     }
                     if status_buf.first() == Some(&b'O') {
                         unsafe { libc::_exit(0) };

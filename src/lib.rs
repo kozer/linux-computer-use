@@ -67,14 +67,15 @@ pub mod diagnostics {
         PortalReport, PreferredBackends, ReadinessReport, ScreenshotCaptureStatus, WindowingReport,
     };
     pub(crate) use crate::diagnostics_impl::{
-        setup_accessibility_report, wtype_compatible_wayland_desktop, SetupReport,
+        apply_resolved_session_env_std, apply_resolved_session_env_tokio, session_dbus_connection,
+        session_env_var, setup_accessibility_report, wtype_compatible_wayland_desktop, SetupReport,
     };
 }
 
 pub mod screenshot {
     pub(crate) use crate::screenshot_impl::{
-        capture_screenshot, prepare_screenshot_payload, ScreenshotCapture, ScreenshotOutputFormat,
-        ScreenshotPayloadOptions, PORTAL_SOURCE,
+        capture_screenshot, is_grim_preferred_capture_route, prepare_screenshot_payload,
+        ScreenshotCapture, ScreenshotOutputFormat, ScreenshotPayloadOptions, PORTAL_SOURCE,
     };
     pub use crate::screenshot_impl::{capture_screenshot_raw, RawScreenshotCapture};
 }

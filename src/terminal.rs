@@ -23,6 +23,18 @@ pub struct TerminalProcess {
     pub command_name: String,
     pub command_line: String,
     pub cwd: Option<String>,
+    /// Unredacted argv kept strictly internal for `terminal_command` targeting.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) raw_command_line: Option<String>,
+}
+
+impl TerminalProcess {
+    pub(crate) fn matching_command_line(&self) -> &str {
+        self.raw_command_line
+            .as_deref()
+            .unwrap_or(&self.command_line)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,9 +188,196 @@ fn process_summary(process: &ProcessInfo) -> TerminalProcess {
     TerminalProcess {
         pid: process.pid,
         command_name: process.command_name.clone(),
-        command_line: process.command_line.clone(),
+        command_line: redact_command_line(&process.command_line),
         cwd: process.cwd.clone(),
+        raw_command_line: Some(process.command_line.clone()),
     }
+}
+
+const REDACTED: &str = "<redacted>";
+
+fn looks_like_secret_key(key: &str) -> bool {
+    let lower = key.trim_start_matches('-').to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "api-key",
+        "api_key",
+        "access-key",
+        "access_key",
+        "private-key",
+        "private_key",
+        "auth",
+        "credential",
+        "bearer",
+        "cookie",
+        "pwd",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn looks_like_secret_token_value(arg: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "AKIA",
+    ];
+    if PREFIXES.iter().any(|prefix| arg.starts_with(prefix)) {
+        return true;
+    }
+    // JWT-like token (`eyJ... . ... . ...`).
+    arg.starts_with("eyJ") && arg.matches('.').count() == 2 && arg.len() >= 24
+}
+
+fn redact_url_credentials(arg: &str) -> Option<String> {
+    let scheme_end = arg.find("://")?;
+    let rest = &arg[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at_pos = authority.rfind('@')?;
+    let userinfo = &authority[..at_pos];
+    if !userinfo.contains(':') {
+        return None;
+    }
+    let mut out = String::with_capacity(arg.len());
+    out.push_str(&arg[..scheme_end + 3]);
+    out.push_str(REDACTED);
+    out.push_str(&rest[at_pos..]);
+    Some(out)
+}
+
+fn is_password_short_p_command(argv0: &str) -> bool {
+    let bin = argv0
+        .rsplit('/')
+        .next()
+        .unwrap_or(argv0)
+        .to_ascii_lowercase();
+    matches!(
+        bin.as_str(),
+        "mysql" | "mariadb" | "mysqldump" | "mysqladmin" | "sshpass" | "htpasswd"
+    )
+}
+
+/// Redact secret-looking flags, values, headers, URL credentials, and tokens
+/// from a command line before exposing it to the model.
+pub(crate) fn redact_command_line(command_line: &str) -> String {
+    let parts: Vec<&str> = command_line.split_whitespace().collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let short_p_secret = is_password_short_p_command(parts[0]);
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    let mut redact_next = false;
+    let mut header_next = false;
+
+    for (idx, part) in parts.iter().enumerate() {
+        if redact_next {
+            out.push(REDACTED.to_string());
+            redact_next = false;
+            continue;
+        }
+        if header_next {
+            header_next = false;
+            if let Some((name, _)) = part.split_once(':') {
+                let lower = name.trim().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "authorization" | "proxy-authorization" | "x-api-key" | "cookie" | "x-auth-token"
+                ) {
+                    out.push(format!("{name}:{REDACTED}"));
+                    continue;
+                }
+            }
+            if looks_like_secret_token_value(part) {
+                out.push(REDACTED.to_string());
+            } else {
+                out.push((*part).to_string());
+            }
+            continue;
+        }
+        if idx == 0 {
+            out.push((*part).to_string());
+            continue;
+        }
+
+        if let Some(redacted_url) = redact_url_credentials(part) {
+            out.push(redacted_url);
+            continue;
+        }
+
+        // Attached short `-pSECRET` for mysql/mariadb/sshpass, or `-uUSER:PASS`.
+        if short_p_secret && part.starts_with("-p") && part.len() > 2 {
+            out.push(format!("-p{REDACTED}"));
+            continue;
+        }
+        if short_p_secret && *part == "-p" {
+            out.push((*part).to_string());
+            redact_next = true;
+            continue;
+        }
+        if (*part == "-u" || *part == "--user") && parts.get(idx + 1).is_some_and(|v| v.contains(':'))
+        {
+            out.push((*part).to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix("-u") {
+            if rest.contains(':') {
+                out.push(format!("-u{REDACTED}"));
+                continue;
+            }
+        }
+        if *part == "-H" || *part == "--header" {
+            out.push((*part).to_string());
+            header_next = true;
+            continue;
+        }
+
+        // `KEY=VALUE` or `--flag=VALUE`
+        if let Some((key, value)) = part.split_once('=') {
+            if !value.is_empty()
+                && (looks_like_secret_key(key) || looks_like_secret_token_value(value))
+            {
+                out.push(format!("{key}={REDACTED}"));
+                continue;
+            }
+            if let Some(redacted_url) = redact_url_credentials(value) {
+                out.push(format!("{key}={redacted_url}"));
+                continue;
+            }
+        }
+
+        // `--password SECRET` / `--token SECRET`
+        if part.starts_with("--") && !part.contains('=') && looks_like_secret_key(part) {
+            out.push((*part).to_string());
+            redact_next = true;
+            continue;
+        }
+
+        if looks_like_secret_token_value(part) {
+            out.push(REDACTED.to_string());
+            continue;
+        }
+
+        out.push((*part).to_string());
+    }
+
+    out.join(" ")
 }
 
 fn is_descendant_of(pid: u32, ancestor_pid: u32, by_pid: &HashMap<u32, &ProcessInfo>) -> bool {
@@ -560,6 +759,7 @@ mod tests {
                 command_name: "bash".to_string(),
                 command_line: "bash".to_string(),
                 cwd: Some("/home/user".to_string()),
+                raw_command_line: None,
             },
             active_process: None,
             process_count: 1,
@@ -637,5 +837,44 @@ mod tests {
             "123 (cmd with spaces) S 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 12345 26";
 
         assert_eq!(parse_stat_contents(stat), Some((7, 12345)));
+    }
+
+    #[test]
+    fn redacts_secrets_in_exposed_command_line_but_keeps_raw_for_internal_matching() {
+        assert_eq!(
+            redact_command_line("mysql -u root -pSuperSecret mydb"),
+            "mysql -u root -p<redacted> mydb"
+        );
+        assert_eq!(
+            redact_command_line("curl --token=ghp_1234567890 -H Authorization:BearerXYZ https://alice:hunter2@example.com/api"),
+            "curl --token=<redacted> -H Authorization:<redacted> https://<redacted>@example.com/api"
+        );
+        assert_eq!(
+            redact_command_line("app --password secret123 --api-key key456 --verbose"),
+            "app --password <redacted> --api-key <redacted> --verbose"
+        );
+        // Non-secret `-p` (like mkdir -p) stays untouched.
+        assert_eq!(
+            redact_command_line("mkdir -p /tmp/my-dir"),
+            "mkdir -p /tmp/my-dir"
+        );
+
+        let info = ProcessInfo {
+            pid: 42,
+            ppid: 1,
+            start_ticks: 10,
+            command_name: "mysql".to_string(),
+            command_line: "mysql -pSuperSecret mydb".to_string(),
+            cwd: None,
+            tty_paths: vec!["/dev/pts/1".to_string()],
+        };
+        let summary = process_summary(&info);
+        assert!(!summary.command_line.contains("SuperSecret"));
+        assert!(summary.matching_command_line().contains("SuperSecret"));
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(
+            !serialized.contains("SuperSecret"),
+            "serialized TerminalProcess must never leak raw_command_line: {serialized}"
+        );
     }
 }

@@ -374,23 +374,36 @@ fn content_result(result: Result<CallToolResult, ErrorData>) -> Result<Value> {
     Ok(Value::Object(merged))
 }
 
-fn screenshot_dir() -> PathBuf {
+struct ScreenshotLocation {
+    dir: PathBuf,
+    is_override: bool,
+}
+
+fn screenshot_location() -> ScreenshotLocation {
     if let Some(dir) = env::var_os(SCREENSHOT_DIR_ENV) {
-        return PathBuf::from(dir);
+        return ScreenshotLocation {
+            dir: PathBuf::from(dir),
+            is_override: true,
+        };
     }
     let cache = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .unwrap_or_else(env::temp_dir);
-    cache.join("computer-use-linux").join("screenshots")
+    ScreenshotLocation {
+        dir: cache.join("computer-use-linux").join("screenshots"),
+        is_override: false,
+    }
 }
 
-fn ensure_private_screenshot_dir(dir: &Path) -> Result<()> {
-    DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)
-        .with_context(|| format!("cannot create {}", dir.display()))?;
+fn ensure_private_screenshot_dir(dir: &Path, is_override: bool) -> Result<()> {
+    if !dir.exists() {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let meta = std::fs::symlink_metadata(dir)
         .with_context(|| format!("cannot stat {}", dir.display()))?;
     if !meta.file_type().is_dir() {
@@ -407,11 +420,60 @@ fn ensure_private_screenshot_dir(dir: &Path) -> Result<()> {
             meta.uid()
         );
     }
+    if is_override {
+        // Never chmod a user-supplied screenshot directory (e.g. ~/Pictures);
+        // only reject group/world-writable directories without sticky bit?
+        // Actually check it's not world-writable so other local users cannot
+        // pre-plant files.
+        if (meta.mode() & 0o002) != 0 {
+            bail!(
+                "screenshot directory {} is world-writable (mode {:04o}); refusing to use unsafe override",
+                dir.display(),
+                meta.mode() & 0o7777
+            );
+        }
+        return Ok(());
+    }
     if (meta.mode() & 0o777) != 0o700 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("cannot set 0700 on {}", dir.display()))?;
     }
     Ok(())
+}
+
+/// Matches only screenshot files written by this tool:
+/// `<secs>-<9-digit-nanos>-<pid>-<seq>.<png|jpg>`.
+fn is_tool_screenshot_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if ext != "png" && ext != "jpg" {
+        return false;
+    }
+    let mut parts = stem.split('-');
+    let Some(secs) = parts.next() else {
+        return false;
+    };
+    let Some(nanos) = parts.next() else {
+        return false;
+    };
+    let Some(pid) = parts.next() else {
+        return false;
+    };
+    let Some(seq) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    !secs.is_empty()
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && nanos.len() == 9
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn prune_screenshots(dir: &Path, max_files: usize, max_age: Duration) {
@@ -422,11 +484,11 @@ fn prune_screenshots(dir: &Path, max_files: usize, max_age: Duration) {
     let mut kept: Vec<(PathBuf, SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_image = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e == "png" || e == "jpg");
-        if !is_image {
+        let matches_pattern = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_tool_screenshot_filename);
+        if !matches_pattern {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -459,13 +521,13 @@ fn write_image(base64_data: &str, mime: &str) -> Result<String> {
         .decode(base64_data)
         .context("image block is not valid base64")?;
     let extension = if mime == "image/jpeg" { "jpg" } else { "png" };
-    let dir = screenshot_dir();
-    ensure_private_screenshot_dir(&dir)?;
+    let location = screenshot_location();
+    ensure_private_screenshot_dir(&location.dir, location.is_override)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!(
+    let path = location.dir.join(format!(
         "{}-{:09}-{}-{seq}.{extension}",
         stamp.as_secs(),
         stamp.subsec_nanos(),
@@ -480,7 +542,9 @@ fn write_image(base64_data: &str, mime: &str) -> Result<String> {
         .with_context(|| format!("cannot create {}", path.display()))?;
     file.write_all(&bytes)
         .with_context(|| format!("cannot write {}", path.display()))?;
-    prune_screenshots(&dir, MAX_SCREENSHOT_FILES, MAX_SCREENSHOT_AGE);
+    if !location.is_override {
+        prune_screenshots(&location.dir, MAX_SCREENSHOT_FILES, MAX_SCREENSHOT_AGE);
+    }
     Ok(path.display().to_string())
 }
 
@@ -814,6 +878,18 @@ async fn serve(loc: &SocketLocation) -> Result<()> {
         }
     }
 
+    // Stop accepting new connections immediately, then drain any in-flight
+    // requests (e.g. an active drag/type holding release guards) with a bounded
+    // grace period before tearing down the socket and exiting.
+    drop(listener);
+    const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    if !drain_in_flight(&in_flight, &activity, SHUTDOWN_DRAIN_TIMEOUT).await {
+        eprintln!(
+            "computer-use-linux daemon: shutdown drain timed out with {} request(s) still in flight",
+            in_flight.load(Ordering::Acquire)
+        );
+    }
+
     let socket_for_cleanup = socket.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         let _lock = acquire_socket_lock(&socket_for_cleanup).ok();
@@ -828,6 +904,27 @@ async fn serve(loc: &SocketLocation) -> Result<()> {
     })
     .await;
     Ok(())
+}
+
+async fn drain_in_flight(
+    in_flight: &AtomicUsize,
+    activity: &Notify,
+    max_wait: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let notified = activity.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if in_flight.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return in_flight.load(Ordering::Acquire) == 0;
+        }
+        let _ = tokio::time::timeout(remaining, notified).await;
+    }
 }
 
 async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
@@ -979,16 +1076,23 @@ mod tests {
     }
 
     #[test]
-    fn write_image_sets_0700_dir_0600_file_and_prunes_excess() {
+    fn write_image_sets_0700_dir_0600_file_and_prunes_only_tool_screenshots() {
         let dir = std::env::temp_dir().join(format!(
             "cul-shot-perms-test-{}-{}",
             std::process::id(),
             getrandom::u64().unwrap()
         ));
-        ensure_private_screenshot_dir(&dir).unwrap();
+        ensure_private_screenshot_dir(&dir, false).unwrap();
         assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // Create user photos that do NOT match the tool's filename pattern.
+        let user_photo = dir.join("vacation.jpg");
+        std::fs::write(&user_photo, b"photo").unwrap();
+        let user_png = dir.join("shot-0.png");
+        std::fs::write(&user_png, b"user-png").unwrap();
+
+        // Create 5 tool-named screenshots.
         for i in 0..5 {
-            let path = dir.join(format!("shot-{i}.png"));
+            let path = dir.join(format!("170000000{i}-000000123-4242-{i}.png"));
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1000,8 +1104,69 @@ mod tests {
             assert_eq!(std::fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
         }
         prune_screenshots(&dir, 3, Duration::from_secs(3600));
-        let remaining = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(remaining, 3);
+        assert!(user_photo.exists(), "user photo must never be pruned");
+        assert!(user_png.exists(), "non-matching png must never be pruned");
+        let tool_remaining = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_tool_screenshot_filename)
+            })
+            .count();
+        assert_eq!(tool_remaining, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_screenshot_dir_is_not_chmodded_and_preserves_user_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "cul-shot-override-test-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_private_screenshot_dir(&dir, true).expect("0755 user-owned override must succeed");
+        assert_eq!(
+            std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777,
+            0o755,
+            "override screenshot dir permissions must not be changed to 0700"
+        );
+
+        // World-writable override directory must still be rejected.
+        let world = dir.join("world");
+        std::fs::create_dir(&world).unwrap();
+        std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_private_screenshot_dir(&world, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drain_in_flight_waits_for_active_requests_and_respects_timeout() {
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let activity = Arc::new(Notify::new());
+
+        let in_flight_bg = Arc::clone(&in_flight);
+        let activity_bg = Arc::clone(&activity);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            in_flight_bg.fetch_sub(1, Ordering::AcqRel);
+            activity_bg.notify_one();
+        });
+        assert!(
+            drain_in_flight(&in_flight, &activity, Duration::from_secs(1)).await,
+            "drain should succeed once in-flight request finishes"
+        );
+
+        // Stuck request hits bounded grace timeout rather than hanging forever.
+        in_flight.store(1, Ordering::Release);
+        assert!(
+            !drain_in_flight(&in_flight, &activity, Duration::from_millis(40)).await,
+            "drain should return false when timeout expires"
+        );
     }
 }

@@ -110,17 +110,70 @@ struct InputDevice {
     sequence: u32,
 }
 
-type Receipt = oneshot::Sender<std::result::Result<(), String>>;
+#[derive(Debug, Clone)]
+pub(crate) enum EiSendError {
+    /// Worker closed before this input was queued; nothing was sent.
+    WorkerClosed,
+    /// Recoverable per-input refusal before framing/flushing (e.g. paused device
+    /// or motion point outside all device regions); nothing was sent and the
+    /// worker remains alive.
+    NotEmitted(String),
+    /// Fatal transport/flush error; worker is exiting and delivery is unknown.
+    TransportFailed(String),
+    /// Timed out waiting to enqueue or receive acknowledgement; delivery is unknown.
+    TimedOut(String),
+}
+
+impl EiSendError {
+    pub(crate) fn is_not_sent(&self) -> bool {
+        matches!(self, Self::WorkerClosed | Self::NotEmitted(_))
+    }
+
+    pub(crate) fn is_session_gone(&self) -> bool {
+        matches!(self, Self::WorkerClosed | Self::TransportFailed(_))
+    }
+}
+
+impl std::fmt::Display for EiSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WorkerClosed => f.write_str("EIS input connection closed"),
+            Self::NotEmitted(msg) | Self::TransportFailed(msg) | Self::TimedOut(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for EiSendError {}
+
+enum EmitError {
+    Recoverable(String),
+    Fatal(String),
+}
+
+enum ReleaseCommand {
+    Input(Input, Receipt),
+    ReleaseAll,
+}
+
+type Receipt = oneshot::Sender<std::result::Result<(), EiSendError>>;
 #[derive(Clone)]
 pub(crate) struct EiInput {
     sender: mpsc::Sender<(Input, Receipt)>,
+    release_sender: mpsc::UnboundedSender<ReleaseCommand>,
 }
 
 impl EiInput {
+    pub(crate) fn is_alive(&self) -> bool {
+        !self.sender.is_closed() && !self.release_sender.is_closed()
+    }
+
     pub(crate) async fn connect(stream: UnixStream, kind: DeviceKind) -> Result<Self> {
         // reis's event stream is !Send. Give each granted session a private
         // thread; dropping every sender closes its channel and ends the thread.
         let (sender, receiver) = mpsc::channel(1);
+        let (release_sender, release_receiver) = mpsc::unbounded_channel();
         let (ready, started) = oneshot::channel();
         std::thread::Builder::new()
             .name("cul-eis-input".into())
@@ -135,7 +188,7 @@ impl EiInput {
                         return;
                     }
                 };
-                runtime.block_on(worker(stream, kind, receiver, ready));
+                runtime.block_on(worker(stream, kind, receiver, release_receiver, ready));
             })
             .context("could not start EIS input worker")?;
         tokio::time::timeout(Duration::from_secs(5), started)
@@ -143,23 +196,85 @@ impl EiInput {
             .context("EIS devices did not resume before the input startup deadline")?
             .context("EIS worker ended before device readiness")?
             .map_err(anyhow::Error::msg)?;
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            release_sender,
+        })
     }
 
     pub(crate) async fn send(&self, input: Input) -> Result<()> {
         let (receipt, received) = oneshot::channel();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            self.sender
-                .send((input, receipt))
-                .await
-                .context("EIS input connection closed")?;
-            received
-                .await
-                .context("EIS input worker stopped")?
-                .map_err(anyhow::Error::msg)
+        if input.is_release() {
+            // Queue releases on an unbounded channel so a release can never time
+            // out waiting to enter a full bounded channel and leave a key/button stuck.
+            if self
+                .release_sender
+                .send(ReleaseCommand::Input(input, receipt))
+                .is_err()
+            {
+                return Err(anyhow::Error::new(EiSendError::WorkerClosed));
+            }
+            return match tokio::time::timeout(Duration::from_secs(3), received).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(error))) => Err(anyhow::Error::new(error)),
+                Ok(Err(_)) => Err(anyhow::Error::new(EiSendError::TransportFailed(
+                    "EIS input worker stopped".into(),
+                ))),
+                Err(_) => {
+                    let _ = self.release_sender.send(ReleaseCommand::ReleaseAll);
+                    Err(anyhow::Error::new(EiSendError::TimedOut(
+                        "EIS input dispatch timed out; re-observe before retrying".into(),
+                    )))
+                }
+            };
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            if self.sender.send((input, receipt)).await.is_err() {
+                return Err(EiSendError::WorkerClosed);
+            }
+            match received.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(EiSendError::TransportFailed(
+                    "EIS input worker stopped".into(),
+                )),
+            }
         })
-        .await
-        .context("EIS input dispatch timed out; re-observe before retrying")?
+        .await;
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(anyhow::Error::new(error)),
+            Err(_) => {
+                let _ = self.release_sender.send(ReleaseCommand::ReleaseAll);
+                Err(anyhow::Error::new(EiSendError::TimedOut(
+                    "EIS input dispatch timed out; re-observe before retrying".into(),
+                )))
+            }
+        }
+    }
+}
+
+fn dispatch_worker_input(
+    input: Input,
+    receipt: Receipt,
+    state: &mut WorkerState,
+) -> bool {
+    match emit(input, &state.connection, &state.devices) {
+        Ok(()) => {
+            state.held.record(input);
+            let _ = receipt.send(Ok(()));
+            true
+        }
+        Err(EmitError::Recoverable(message)) => {
+            let _ = receipt.send(Err(EiSendError::NotEmitted(message)));
+            // Keep the worker alive on recoverable per-input errors (e.g. paused
+            // device during screen lock or out-of-region motion point).
+            true
+        }
+        Err(EmitError::Fatal(message)) => {
+            let _ = receipt.send(Err(EiSendError::TransportFailed(message)));
+            false
+        }
     }
 }
 
@@ -167,6 +282,7 @@ async fn worker(
     stream: UnixStream,
     kind: DeviceKind,
     mut requests: mpsc::Receiver<(Input, Receipt)>,
+    mut releases: mpsc::UnboundedReceiver<ReleaseCommand>,
     ready: oneshot::Sender<std::result::Result<(), String>>,
 ) {
     let startup = async {
@@ -215,19 +331,39 @@ async fn worker(
                 let Some(Ok(event)) = event else { break };
                 if handle_event(event, kind, &state.connection, &mut state.devices).is_err() { break; }
             }
+            release = releases.recv() => {
+                match release {
+                    Some(ReleaseCommand::Input(input, receipt)) => {
+                        if !dispatch_worker_input(input, receipt, &mut state) {
+                            break;
+                        }
+                    }
+                    Some(ReleaseCommand::ReleaseAll) => {
+                        state.release_all();
+                    }
+                    None => break,
+                }
+            }
             request = requests.recv() => {
-                let Some((input, receipt)) = request else { break };
+                let Some((input, receipt)) = request else {
+                    while let Ok(cmd) = releases.try_recv() {
+                        match cmd {
+                            ReleaseCommand::Input(input, receipt) => {
+                                if !dispatch_worker_input(input, receipt, &mut state) {
+                                    break;
+                                }
+                            }
+                            ReleaseCommand::ReleaseAll => state.release_all(),
+                        }
+                    }
+                    break;
+                };
                 // A caller that timed out must not leave queued presses behind,
                 // but releases must always run so keys/buttons never stick down.
                 if receipt.is_closed() && !input.is_release() { continue; }
-                let result = emit(input, &state.connection, &state.devices)
-                    .map_err(|error| format!("{error:#}"));
-                if result.is_ok() {
-                    state.held.record(input);
+                if !dispatch_worker_input(input, receipt, &mut state) {
+                    break;
                 }
-                let failed = result.is_err();
-                let _ = receipt.send(result);
-                if failed { break; }
             }
         }
     }
@@ -321,7 +457,11 @@ fn device_ready(kind: DeviceKind, devices: &[InputDevice]) -> bool {
     }
 }
 
-fn emit(input: Input, connection: &reis::event::Connection, devices: &[InputDevice]) -> Result<()> {
+fn emit(
+    input: Input,
+    connection: &reis::event::Connection,
+    devices: &[InputDevice],
+) -> std::result::Result<(), EmitError> {
     let key_state = |state| {
         if state == 0 {
             ei::keyboard::KeyState::Released
@@ -399,7 +539,9 @@ fn emit(input: Input, connection: &reis::event::Connection, devices: &[InputDevi
             };
             // SAFETY: now points to an initialized, writable timespec.
             if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-                bail!("could not timestamp EIS input");
+                return Err(EmitError::Recoverable(
+                    "could not timestamp EIS input".to_string(),
+                ));
             }
             let micros = (now.tv_sec as u64).saturating_mul(1_000_000) + now.tv_nsec as u64 / 1000;
             device.device().frame(connection.serial(), micros);
@@ -408,9 +550,13 @@ fn emit(input: Input, connection: &reis::event::Connection, devices: &[InputDevi
         }
     }
     if !emitted {
-        bail!("EIS input device is not resumed; no input was sent");
+        return Err(EmitError::Recoverable(
+            "EIS input device is not resumed; no input was sent".to_string(),
+        ));
     }
-    connection.flush().context("could not flush EIS input")?;
+    connection
+        .flush()
+        .map_err(|error| EmitError::Fatal(format!("could not flush EIS input: {error}")))?;
     Ok(())
 }
 
@@ -670,5 +816,145 @@ mod tests {
                 (u32::from(b'c'), false),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn recoverable_emit_error_keeps_worker_alive_and_accepts_subsequent_input() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<bool>();
+        let (paused_ack_tx, paused_ack_rx) = oneshot::channel::<()>();
+        let (resumed_ack_tx, resumed_ack_rx) = oneshot::channel::<()>();
+        let (recorded, received) = oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            let context = eis::Context::new(server).unwrap();
+            let mut handshake = EisHandshaker::new(&context, 1);
+            let response = loop {
+                if let Some(response) = handshake.handle_request(next(&context)).unwrap() {
+                    break response;
+                }
+                context.flush().unwrap();
+            };
+            let mut converter = EisRequestConverter::new(&context, response, 1);
+            let connection = converter.handle().clone();
+            let _seat = connection.add_seat(
+                Some("fixture"),
+                DeviceCapability::Keyboard | DeviceCapability::Text,
+            );
+            connection.flush().unwrap();
+            let mut device_handle: Option<reis::request::Device> = None;
+            let mut paused_ack = Some(paused_ack_tx);
+            let mut resumed_ack = Some(resumed_ack_tx);
+            let mut keys = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(should_pause) = pause_rx.try_recv() {
+                    if let Some(ref dev) = device_handle {
+                        if should_pause {
+                            dev.paused();
+                            connection.flush().unwrap();
+                            if let Some(tx) = paused_ack.take() {
+                                let _ = tx.send(());
+                            }
+                        } else {
+                            dev.resumed();
+                            connection.flush().unwrap();
+                            if let Some(tx) = resumed_ack.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let mut fd = libc::pollfd {
+                    fd: context.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut fd, 1, 10) };
+                if ready > 0 {
+                    if context.read().is_err() {
+                        break;
+                    }
+                    while let Some(pending) = context.pending_request() {
+                        match pending {
+                            PendingRequestResult::Request(req) => {
+                                converter.handle_request(req).unwrap();
+                            }
+                            _ => break,
+                        }
+                    }
+                    while let Some(request) = converter.next_request() {
+                        match request {
+                            EisRequest::Bind(request) => {
+                                let dev = request.seat.add_device(
+                                    Some("keyboard"),
+                                    eis::device::DeviceType::Virtual,
+                                    DeviceCapability::Keyboard | DeviceCapability::Text,
+                                    |_| {},
+                                );
+                                device_handle = Some(dev);
+                                connection.flush().unwrap();
+                            }
+                            EisRequest::Ready(request) => {
+                                request.device.resumed();
+                                connection.flush().unwrap();
+                            }
+                            EisRequest::TextKeysym(request) => {
+                                if request.state == eis::keyboard::KeyState::Press {
+                                    keys.push(request.keysym);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    connection.flush().unwrap();
+                    if fd.revents & libc::POLLHUP != 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = recorded.send(keys);
+        });
+
+        let input = EiInput::connect(client, DeviceKind::Keyboard)
+            .await
+            .unwrap();
+        assert!(input.is_alive());
+
+        // Pause device -> sending input must fail recoverably without killing worker.
+        pause_tx.send(true).unwrap();
+        paused_ack_rx.await.unwrap();
+        // Give worker event loop a moment to process DevicePaused.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let err = input
+            .send(Input::Keysym(i32::from(b'p'), 1))
+            .await
+            .expect_err("paused device must reject input");
+        assert!(
+            matches!(err.downcast_ref::<EiSendError>(), Some(EiSendError::NotEmitted(_))),
+            "expected NotEmitted, got: {err:#}"
+        );
+        assert!(
+            input.is_alive(),
+            "recoverable emit error must keep EIS worker alive"
+        );
+
+        // Resume device -> subsequent input must succeed on the same worker!
+        pause_tx.send(false).unwrap();
+        resumed_ack_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        input.send(Input::Keysym(i32::from(b'k'), 1)).await.unwrap();
+        input.send(Input::Keysym(i32::from(b'k'), 0)).await.unwrap();
+        drop(input);
+
+        let keys = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(keys, vec![u32::from(b'k')]);
     }
 }

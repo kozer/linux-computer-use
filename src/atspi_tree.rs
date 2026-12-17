@@ -322,12 +322,13 @@ pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSumma
     let mut apps = Vec::new();
     let deadline = Instant::now() + LIST_APPS_TIMEOUT;
 
-    let mut pending = stream::iter(roots.into_iter().take(limit))
-        .map(|object_ref| {
+    let mut indexed_apps: Vec<(usize, AccessibleAppSummary)> = Vec::new();
+    let mut pending = stream::iter(roots.into_iter().take(limit).enumerate())
+        .map(|(index, object_ref)| {
             let conn = &conn;
             let dbus = dbus.as_ref();
             async move {
-                match timeout(APP_SUMMARY_TIMEOUT, async {
+                let summary = match timeout(APP_SUMMARY_TIMEOUT, async {
                     let proxy = open_accessible(conn, &object_ref).await.ok()?;
                     read_app_summary(&proxy, &object_ref, dbus).await
                 })
@@ -341,19 +342,22 @@ pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSumma
                         );
                         None
                     }
-                }
+                };
+                summary.map(|summary| (index, summary))
             }
         })
         .buffer_unordered(LIST_APPS_CONCURRENCY);
 
     while let Ok(next) = timeout_at(deadline, pending.next()).await {
         match next {
-            Some(Some(summary)) => apps.push(summary),
+            Some(Some(entry)) => indexed_apps.push(entry),
             Some(None) => {}
             None => break,
         }
     }
 
+    indexed_apps.sort_by_key(|(index, _)| *index);
+    apps.extend(indexed_apps.into_iter().map(|(_, summary)| summary));
     Ok(apps)
 }
 
@@ -971,21 +975,34 @@ async fn perform_action_inner(
 /// this way needs no pointer coordinates. Verifies the Selected state.
 pub(crate) async fn select_in_parent(object_ref_id: &str) -> Result<()> {
     let object_ref = object_ref_from_id(object_ref_id)?;
-    timeout(ACTION_QUERY_TIMEOUT, async {
-        let conn = connect().await?;
+    let conn = connect().await?;
+    let (proxy, parent_ref, index) = timeout(ACTION_QUERY_TIMEOUT, async {
         let proxy = open_accessible(&conn, &object_ref).await?;
         let index = proxy.get_index_in_parent().await?;
         if index < 0 {
             return Err(anyhow!("element reports no index in its parent"));
         }
         let parent_ref = proxy.parent().await?;
-        let parent = open_accessible(&conn, &parent_ref).await?;
-        let selection = parent
+        Ok::<_, anyhow::Error>((proxy, parent_ref, index))
+    })
+    .await
+    .context("AT-SPI selection setup timed out before mutation; no change was sent")??;
+
+    let parent = timeout(ACTION_QUERY_TIMEOUT, open_accessible(&conn, &parent_ref))
+        .await
+        .context("AT-SPI selection setup timed out before mutation; no change was sent")??;
+    let selection = timeout(ACTION_QUERY_TIMEOUT, async {
+        parent
             .proxies()
             .await?
             .selection()
             .await
-            .context("parent has no AT-SPI Selection interface")?;
+            .context("parent has no AT-SPI Selection interface")
+    })
+    .await
+    .context("AT-SPI selection setup timed out before mutation; no change was sent")??;
+
+    timeout(ACTION_QUERY_TIMEOUT, async {
         if !selection.select_child(index).await? {
             return Err(anyhow!("AT-SPI Selection rejected the element"));
         }
@@ -998,13 +1015,13 @@ pub(crate) async fn select_in_parent(object_ref_id: &str) -> Result<()> {
         Err(anyhow!("selection verification failed"))
     })
     .await
-    .context("AT-SPI selection exceeded its 5-second deadline")?
+    .context("AT-SPI selection timed out after dispatch — outcome unknown; re-observe before retrying")?
 }
 
 pub(crate) async fn select_element_text(object_ref_id: &str, start: i32, end: i32) -> Result<()> {
     let object_ref = object_ref_from_id(object_ref_id)?;
-    timeout(ACTION_QUERY_TIMEOUT, async {
-        let conn = connect().await?;
+    let conn = connect().await?;
+    let (text, selections) = timeout(ACTION_QUERY_TIMEOUT, async {
         let proxy = open_accessible(&conn, &object_ref).await?;
         let proxies = proxy.proxies().await?;
         let text = proxies
@@ -1019,6 +1036,12 @@ pub(crate) async fn select_element_text(object_ref_id: &str, start: i32, end: i3
         }
         // atspi-proxies 0.13 generates GetNselections (wrong capitalization).
         let selections: i32 = text.inner().call("GetNSelections", &()).await?;
+        Ok::<_, anyhow::Error>((text, selections))
+    })
+    .await
+    .context("AT-SPI text selection setup timed out before mutation; no change was sent")??;
+
+    timeout(ACTION_QUERY_TIMEOUT, async {
         let ok = if selections > 0 {
             text.set_selection(0, start, end).await?
         } else {
@@ -1036,21 +1059,28 @@ pub(crate) async fn select_element_text(object_ref_id: &str, start: i32, end: i3
         Err(anyhow!("selection verification failed"))
     })
     .await
-    .context("AT-SPI text selection exceeded its 5-second deadline")?
+    .context("AT-SPI text selection timed out after dispatch — outcome unknown; re-observe before retrying")?
 }
 
 pub async fn set_element_value(object_ref_id: &str, value: &str) -> Result<ValueSetInvocation> {
     let object_ref = object_ref_from_id(object_ref_id)?;
-    timeout(ACTION_QUERY_TIMEOUT, async {
-        let conn = connect().await?;
+    let conn = connect().await?;
+    let (proxy, proxies) = timeout(ACTION_QUERY_TIMEOUT, async {
         let proxy = open_accessible(&conn, &object_ref)
             .await
             .with_context(|| format!("failed to open AT-SPI object {object_ref_id}"))?;
         let proxies = proxy.proxies().await?;
-        set_element_value_with_proxies(&proxy, &proxies, value).await
+        Ok::<_, anyhow::Error>((proxy, proxies))
     })
     .await
-    .context("AT-SPI set_element_value exceeded its 5-second deadline")?
+    .context("AT-SPI set_element_value setup timed out before mutation; no change was sent")??;
+
+    timeout(
+        ACTION_QUERY_TIMEOUT,
+        set_element_value_with_proxies(&proxy, &proxies, value),
+    )
+    .await
+    .context("AT-SPI set_element_value timed out after dispatch — outcome unknown; re-observe before retrying")?
 }
 
 async fn set_element_value_with_proxies(

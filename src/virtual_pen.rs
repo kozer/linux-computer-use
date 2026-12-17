@@ -1303,17 +1303,69 @@ struct ProcessLock {
     _file: std::fs::File,
 }
 
-fn process_lock(wait: Duration) -> std::result::Result<ProcessLock, PenError> {
-    use std::os::fd::AsRawFd;
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+fn safe_virtual_pen_lock_dir() -> std::result::Result<PathBuf, PenError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let euid = unsafe { libc::geteuid() };
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(std::env::temp_dir);
+        .map(|dir| dir.join("computer-use-linux"))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("computer-use-linux-{euid}")));
+    if !base.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&base)
+            .map_err(|error| {
+                PenError::NoRoute(format!(
+                    "could not create virtual pen lock dir {}: {error}",
+                    base.display()
+                ))
+            })?;
+    }
+    let meta = std::fs::symlink_metadata(&base).map_err(|error| {
+        PenError::NoRoute(format!(
+            "could not stat virtual pen lock dir {}: {error}",
+            base.display()
+        ))
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(PenError::NoRoute(format!(
+            "virtual pen lock dir {} is not a real directory",
+            base.display()
+        )));
+    }
+    if meta.uid() != euid {
+        return Err(PenError::NoRoute(format!(
+            "virtual pen lock dir {} is owned by uid {} (expected {euid})",
+            base.display(),
+            meta.uid()
+        )));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                PenError::NoRoute(format!(
+                    "could not set 0700 on virtual pen lock dir {}: {error}",
+                    base.display()
+                ))
+            },
+        )?;
+    }
+    Ok(base)
+}
+
+fn process_lock(wait: Duration) -> std::result::Result<ProcessLock, PenError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = safe_virtual_pen_lock_dir()?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("computer-use-linux-virtual-pen.lock"))
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("virtual-pen.lock"))
         .map_err(|error| PenError::NoRoute(format!("the virtual pen lock file: {error}")))?;
     let deadline = Instant::now() + wait;
     loop {
@@ -2553,6 +2605,7 @@ async fn kscreen_rotations() -> Option<std::collections::HashMap<String, u32>> {
             .arg("-j")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await

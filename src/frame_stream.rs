@@ -342,6 +342,7 @@ impl FrameStream {
         };
         let inner = Arc::clone(&self.inner);
         let interval = Duration::from_secs_f32(1.0 / fps);
+        let _ = indicator;
         tokio::spawn(async move {
             while !stop.load(Ordering::Acquire) {
                 let tick_start = Instant::now();
@@ -355,13 +356,11 @@ impl FrameStream {
                 if !still_current || timed_out {
                     break;
                 }
-                let capture = {
-                    let _hold = match indicator.as_deref() {
-                        Some(ind) => ind.hold_for_capture().await.ok(),
-                        None => None,
-                    };
-                    capture_ppm_grim(region.as_deref()).await
-                };
+                // Do not hold the indicator overlay in the continuous background
+                // loop: hiding/showing on every frame at up to 8 fps would flicker
+                // or keep the overlay hidden continuously. One-off captures and
+                // `wait_for_change` take the hold explicitly.
+                let capture = capture_ppm_grim(region.as_deref()).await;
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -393,6 +392,7 @@ impl FrameStream {
         &self,
         max_age_ms: u64,
         region: Option<&str>,
+        indicator: Option<&crate::indicator::Indicator>,
     ) -> Result<(RawPpmFrame, bool)> {
         let cached = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,9 +410,39 @@ impl FrameStream {
         if let Some(frame) = cached {
             return Ok((frame, true));
         }
+        let _hold = match indicator {
+            Some(ind) => match ind.hold_for_capture().await {
+                Ok(hold) => Some(hold),
+                Err(error) => {
+                    let message =
+                        format!("could not hide indicator overlay before capture: {error:#}");
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.last_error = Some(message.clone());
+                    return Err(anyhow!(message));
+                }
+            },
+            None => None,
+        };
         let frame = capture_ppm_grim(region).await?;
         Ok((frame, false))
     }
+}
+
+/// Parse a `grim -g` geometry string `"X,Y WxH"` into `(x, y, width, height)`.
+pub(crate) fn parse_grim_region(region: &str) -> Option<(i32, i32, u32, u32)> {
+    let mut parts = region.split_whitespace();
+    let origin = parts.next()?;
+    let size = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (x, y) = origin.split_once(',')?;
+    let (w, h) = size.split_once('x')?;
+    let x: i32 = x.parse().ok()?;
+    let y: i32 = y.parse().ok()?;
+    let w: u32 = w.parse().ok()?;
+    let h: u32 = h.parse().ok()?;
+    (w > 0 && h > 0).then_some((x, y, w, h))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -499,7 +529,11 @@ pub(crate) async fn run_wait_for_change(
         let region = region.clone();
         async move {
             let _hold = match indicator {
-                Some(ind) => ind.hold_for_capture().await.ok(),
+                Some(ind) => Some(
+                    ind.hold_for_capture()
+                        .await
+                        .context("could not hide indicator overlay before capture")?,
+                ),
                 None => None,
             };
             capture_ppm_grim(region.as_deref()).await

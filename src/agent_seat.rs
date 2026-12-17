@@ -1007,11 +1007,20 @@ mod x11 {
     /// Removes agent masters whose marker window is gone: their server's
     /// X connection closed without removing them (a crash or SIGKILL).
     fn sweep_stale_masters(display: &X11Display) -> Result<()> {
-        let infos = display
+        let infos = match display
             .conn()
-            .xinput_xi_query_device(xinput::Device::ALL_MASTER)?
-            .reply()?
-            .infos;
+            .xinput_xi_query_device(xinput::Device::ALL_MASTER)
+            .map_err(anyhow::Error::from)
+            .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from))
+        {
+            Ok(reply) => reply.infos,
+            Err(error) => {
+                eprintln!(
+                    "computer-use-linux: skipping stale X11 agent-seat master sweep: {error}"
+                );
+                return Ok(());
+            }
+        };
         for info in infos {
             if info.type_ != xinput::DeviceType::MASTER_POINTER {
                 continue;
@@ -1020,14 +1029,21 @@ mod x11 {
             let Some(marker) = master_marker(&name) else {
                 continue;
             };
-            let alive = display
-                .conn()
-                .get_window_attributes(marker)?
-                .reply()
-                .is_ok();
+            let alive = match display.conn().get_window_attributes(marker) {
+                Ok(cookie) => cookie.reply().is_ok(),
+                Err(error) => {
+                    eprintln!(
+                        "computer-use-linux: skipping X11 agent-seat marker probe for {name:?}: {error}"
+                    );
+                    continue;
+                }
+            };
             if !alive {
-                remove_master(display, info.deviceid)
-                    .with_context(|| format!("could not remove the stale agent master {name:?}"))?;
+                if let Err(error) = remove_master(display, info.deviceid) {
+                    eprintln!(
+                        "computer-use-linux: skipping failed stale agent master removal for {name:?}: {error:#}"
+                    );
+                }
             }
         }
         Ok(())
@@ -1431,7 +1447,22 @@ mod sway {
             let pointer_manager: Option<pointer_manager::ZwlrVirtualPointerManagerV1> =
                 find_global(&state, "zwlr_virtual_pointer_manager_v1", 2)
                     .map(|(global, version)| registry.bind(global, version, &qh, ()));
-            let transient = transient_manager.create(&qh, ());
+            struct TransientSeatCleanup<'a> {
+                conn: &'a wayland_client::Connection,
+                transient: Option<transient_seat::ExtTransientSeatV1>,
+            }
+            impl Drop for TransientSeatCleanup<'_> {
+                fn drop(&mut self) {
+                    if let Some(transient) = self.transient.take() {
+                        transient.destroy();
+                        let _ = self.conn.flush();
+                    }
+                }
+            }
+            let mut transient_guard = TransientSeatCleanup {
+                conn: &conn,
+                transient: Some(transient_manager.create(&qh, ())),
+            };
             while state.ready.is_none() {
                 bounded_sync(&conn, &mut queue, &mut state, deadline, ACTION)?;
             }
@@ -1467,6 +1498,11 @@ mod sway {
                 manager.destroy();
             }
             bounded_sync(&conn, &mut queue, &mut state, deadline, ACTION)?;
+            let transient = transient_guard
+                .transient
+                .take()
+                .expect("transient seat still owned by guard");
+            drop(transient_guard);
             // Clients learn about the new seat from its global and bind it,
             // then create its keyboard and pointer, on their next dispatch.
             // Input sent before that never reaches them: wlroots sends no
@@ -1818,6 +1854,30 @@ mod sway {
         const GET_BINDING_STATE: u32 = 12;
         const GET_SEATS: u32 = 101;
 
+        const MAX_SWAY_IPC_PAYLOAD: usize = 64 * 1024 * 1024;
+
+        pub(in super::super) fn parse_ipc_header(
+            header: &[u8; 14],
+            expected_kind: u32,
+        ) -> Result<usize> {
+            if &header[..6] != b"i3-ipc" {
+                bail!("sway IPC reply had invalid magic header");
+            }
+            let length = u32::from_ne_bytes(header[6..10].try_into().expect("4 bytes")) as usize;
+            let reply_kind = u32::from_ne_bytes(header[10..14].try_into().expect("4 bytes"));
+            if reply_kind != expected_kind {
+                bail!(
+                    "sway IPC reply type mismatch (expected {expected_kind}, got {reply_kind})"
+                );
+            }
+            if length > MAX_SWAY_IPC_PAYLOAD {
+                bail!(
+                    "sway IPC reply length {length} exceeds {MAX_SWAY_IPC_PAYLOAD} byte limit"
+                );
+            }
+            Ok(length)
+        }
+
         fn request(kind: u32) -> Result<serde_json::Value> {
             let path = std::env::var("SWAYSOCK")
                 .context("the agent seat needs SWAYSOCK to verify focus")?;
@@ -1831,7 +1891,7 @@ mod sway {
             stream.write_all(&message)?;
             let mut header = [0u8; 14];
             stream.read_exact(&mut header)?;
-            let length = u32::from_ne_bytes(header[6..10].try_into().expect("4 bytes")) as usize;
+            let length = parse_ipc_header(&header, kind)?;
             let mut payload = vec![0u8; length];
             stream.read_exact(&mut payload)?;
             serde_json::from_slice(&payload).context("sway IPC reply was not JSON")
@@ -2620,5 +2680,25 @@ mod tests {
         let layout = sway::sway_ipc::layout_of(&outputs).unwrap();
         assert_eq!((layout.width, layout.height), (3840, 1440));
         assert_eq!(layout.logical(200.0, 100.0), (100.0, 50.0));
+    }
+
+    #[test]
+    fn sway_ipc_header_validates_magic_type_and_length_cap() {
+        let make = |magic: &[u8; 6], len: u32, kind: u32| {
+            let mut h = [0u8; 14];
+            h[..6].copy_from_slice(magic);
+            h[6..10].copy_from_slice(&len.to_ne_bytes());
+            h[10..14].copy_from_slice(&kind.to_ne_bytes());
+            h
+        };
+        assert_eq!(
+            sway::sway_ipc::parse_ipc_header(&make(b"i3-ipc", 128, 4), 4).unwrap(),
+            128
+        );
+        assert!(sway::sway_ipc::parse_ipc_header(&make(b"BADHDR", 128, 4), 4).is_err());
+        assert!(sway::sway_ipc::parse_ipc_header(&make(b"i3-ipc", 128, 9), 4).is_err());
+        assert!(
+            sway::sway_ipc::parse_ipc_header(&make(b"i3-ipc", 65 * 1024 * 1024, 4), 4).is_err()
+        );
     }
 }

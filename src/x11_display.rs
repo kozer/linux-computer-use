@@ -514,6 +514,37 @@ impl X11Display {
             .collect()
     }
 
+    /// `_NET_WM_PID` for each window, pipelined in one X11 round trip.
+    pub(crate) fn window_pids(&self, windows: &[Window]) -> Vec<Option<u32>> {
+        let Some(atom_reply) = self
+            .conn
+            .intern_atom(true, b"_NET_WM_PID")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return vec![None; windows.len()];
+        };
+        if atom_reply.atom == x11rb::NONE {
+            return vec![None; windows.len()];
+        }
+        let cookies = windows
+            .iter()
+            .map(|&window| {
+                self.conn
+                    .get_property(false, window, atom_reply.atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        cookies
+            .into_iter()
+            .map(|cookie| {
+                let reply = cookie?.reply().ok()?;
+                let pid = reply.value32()?.next().filter(|&pid| pid > 0);
+                pid
+            })
+            .collect()
+    }
+
     /// The WM's `_NET_FRAME_EXTENTS` for `window`, or `None` when the WM does
     /// not publish it.
     pub(crate) fn frame_extents(&self, window: Window) -> Result<Option<FrameExtents>> {

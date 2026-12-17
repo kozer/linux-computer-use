@@ -1080,12 +1080,23 @@ fn write_kwin_script_file(plugin_name: &str, script: &str) -> Result<std::path::
 
 fn parse_kwin_windows(json: &str) -> Result<Vec<WindowInfo>> {
     let snapshot = parse_kwin_snapshot(json)?;
-    let mut windows = snapshot
-        .windows
-        .into_iter()
-        .filter(element_window)
-        .map(WindowInfo::try_from)
-        .collect::<Result<Vec<_>>>()?;
+    let mut windows = Vec::with_capacity(snapshot.windows.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(snapshot.windows.len());
+    for raw_window in snapshot.windows.into_iter().filter(element_window) {
+        match WindowInfo::try_from(raw_window) {
+            Ok(window) => {
+                if !seen_ids.insert(window.window_id) {
+                    bail!("duplicate KWin window_id {}", window.window_id);
+                }
+                windows.push(window);
+            }
+            Err(error) => {
+                eprintln!(
+                    "computer-use-linux: skipping malformed KWin window entry: {error:#}"
+                );
+            }
+        }
+    }
     windows.sort_by_key(|window| window.window_id);
     Ok(windows)
 }
@@ -1778,17 +1789,20 @@ fn gdbus_introspect_contains(
     interface: &str,
     member: &str,
 ) -> ProbeCheck {
-    match std::process::Command::new("gdbus")
-        .args([
-            "introspect",
-            "--session",
-            "--dest",
-            destination,
-            "--object-path",
-            object_path,
-        ])
-        .output()
-    {
+    let mut command = std::process::Command::new("gdbus");
+    command.args([
+        "introspect",
+        "--session",
+        "--dest",
+        destination,
+        "--object-path",
+        object_path,
+    ]);
+    match crate::command_runner::output_blocking_with_timeout(
+        &mut command,
+        "probe KWin D-Bus introspection",
+        Duration::from_secs(2),
+    ) {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let needle = format!("{interface}.{member}");
@@ -2947,5 +2961,16 @@ mod pen_stacking_tests {
                 ("00000000-0000-0000-0000-000000000006".to_string(), Some(-1)),
             ]
         );
+    }
+
+    #[test]
+    fn parse_kwin_windows_skips_malformed_entry_instead_of_failing_whole_list() {
+        let json = r#"{"windows":[
+            {"caption":"Malformed without id"},
+            {"internalId":"{00000000-0000-0000-0000-000000000001}","caption":"Healthy","resourceClass":"app","frameGeometry":{"x":0,"y":0,"width":200,"height":100}}
+        ]}"#;
+        let windows = super::parse_kwin_windows(json).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title.as_deref(), Some("Healthy"));
     }
 }

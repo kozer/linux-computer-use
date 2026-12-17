@@ -264,9 +264,16 @@ fn resolve_node_binary() -> PathBuf {
 /// `--experimental-permission` on Node 20 and early 22, none before that.
 async fn node_permission_flag(node_bin: &Path) -> Option<&'static str> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    static CACHED: tokio::sync::OnceCell<Option<&'static str>> = tokio::sync::OnceCell::const_new();
-    // Only cache for the default lookup; explicit overrides are probed directly.
+    static CACHED: std::sync::OnceLock<tokio::sync::Mutex<Option<Option<&'static str>>>> =
+        std::sync::OnceLock::new();
+    enum ProbeOutcome {
+        Definite(Option<&'static str>),
+        TimedOut,
+    }
+    // Only cache definite results for the default lookup; timeouts must not
+    // permanently disable Node's permission model for later workers.
     let probe = || async {
+        let mut any_timed_out = false;
         for flag in ["--permission", "--experimental-permission"] {
             let mut cmd = Command::new(node_bin);
             cmd.env_clear()
@@ -277,21 +284,35 @@ async fn node_permission_flag(node_bin: &Path) -> Option<&'static str> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            let ok = tokio::time::timeout(PROBE_TIMEOUT, cmd.status())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .is_some_and(|s| s.success());
-            if ok {
-                return Some(flag);
+            match tokio::time::timeout(PROBE_TIMEOUT, cmd.status()).await {
+                Ok(Ok(status)) if status.success() => return ProbeOutcome::Definite(Some(flag)),
+                Ok(_) => {}
+                Err(_) => any_timed_out = true,
             }
         }
-        None
+        if any_timed_out {
+            ProbeOutcome::TimedOut
+        } else {
+            ProbeOutcome::Definite(None)
+        }
     };
     if env::var(NODE_BIN_ENV).is_ok() {
-        probe().await
-    } else {
-        *CACHED.get_or_init(probe).await
+        return match probe().await {
+            ProbeOutcome::Definite(flag) => flag,
+            ProbeOutcome::TimedOut => None,
+        };
+    }
+    let cache = CACHED.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some(cached) = *guard {
+        return cached;
+    }
+    match probe().await {
+        ProbeOutcome::Definite(flag) => {
+            *guard = Some(flag);
+            flag
+        }
+        ProbeOutcome::TimedOut => None,
     }
 }
 

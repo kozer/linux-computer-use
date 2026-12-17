@@ -420,7 +420,15 @@ fn parse_windows(
     let mut windows = Vec::with_capacity(raw.len());
     let mut full_ids = HashMap::with_capacity(raw.len());
     for window in raw {
-        let window_id = parse_window_id(&window.id)?;
+        let window_id = match parse_window_id(&window.id) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!(
+                    "computer-use-linux: skipping malformed Umbriel window entry: {error:#}"
+                );
+                continue;
+            }
+        };
         if full_ids.insert(window_id, window.id.clone()).is_some() {
             bail!(
                 "two Umbriel windows share the window_id prefix of {}",
@@ -805,5 +813,22 @@ mod tests {
     fn workspace_index_is_the_part_after_the_output_name() {
         assert_eq!(parse_workspace_index("eDP-2:4"), Some(4));
         assert_eq!(parse_workspace_index("scratch"), None);
+    }
+
+    #[test]
+    fn parse_windows_skips_malformed_id_entries_but_fails_on_duplicate_ids() {
+        let json = r#"[
+            {"id":"not-hex","title":"Broken","app_id":"bad"},
+            {"id":"0123456789abcdef0001","title":"Good","app_id":"good"}
+        ]"#;
+        let (windows, _) = parse_windows(json.as_bytes(), None).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title.as_deref(), Some("Good"));
+
+        let dup = r#"[
+            {"id":"0123456789abcdef0001","title":"A","app_id":"a"},
+            {"id":"0123456789abcdef0002","title":"B","app_id":"b"}
+        ]"#;
+        assert!(parse_windows(dup.as_bytes(), None).is_err());
     }
 }

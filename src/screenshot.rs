@@ -503,6 +503,23 @@ fn grim_preferred_now() -> bool {
     )
 }
 
+/// True when `grim` is the active preferred desktop capture route (not
+/// overridden by a non-grim forced backend, pixelflux, or umbriel `dms`).
+pub(crate) fn is_grim_preferred_capture_route() -> bool {
+    match forced_backend() {
+        Ok(Some(ScreenshotBackend::Grim)) => return true,
+        Ok(Some(_)) | Err(_) => return false,
+        Ok(None) => {}
+    }
+    if crate::pixelflux::PixelfluxConfig::from_env().is_some() {
+        return false;
+    }
+    if !cfg!(test) && crate::windowing::backends::umbriel::is_umbriel_session() {
+        return false;
+    }
+    grim_preferred_now()
+}
+
 /// True when PATH holds an executable `grim`.
 fn grim_available() -> bool {
     std::env::var_os("PATH").is_some_and(|path| crate::server::executable_in(&path, "grim"))

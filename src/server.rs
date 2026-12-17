@@ -781,15 +781,13 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<SelectTextParams>,
     ) -> Json<ActionOutput> {
-        let object_ref = {
-            let _guard = self.input_operation_lock.lock().await;
-            self.resolve_object_ref(
-                params.element_index,
-                params.element_identifier.as_deref(),
-                &params.selector(),
-                ElementResolvePurpose::SelectText,
-            )
-        };
+        let _guard = self.input_operation_lock.lock().await;
+        let object_ref = self.resolve_object_ref(
+            params.element_index,
+            params.element_identifier.as_deref(),
+            &params.selector(),
+            ElementResolvePurpose::SelectText,
+        );
         let result = match object_ref {
             Ok(object_ref) => {
                 select_element_text(&object_ref, params.start_offset, params.end_offset)
@@ -977,19 +975,17 @@ impl ComputerUseLinux {
             WatchAction::Latest => {
                 let max_age = params.max_age_ms.unwrap_or(600);
                 let max_width = params.max_width.unwrap_or(1920);
-                let _hold = match self.indicator.hold_for_capture().await {
-                    Ok(h) => Some(h),
-                    Err(_) => None,
-                };
                 match self
                     .frame_stream
-                    .latest_or_capture(max_age, params.region.as_deref())
+                    .latest_or_capture(max_age, params.region.as_deref(), Some(&self.indicator))
                     .await
                 {
                     Ok((frame, from_cache)) => {
                         let age_ms = frame.captured_at.elapsed().as_millis() as u64;
                         let (orig_w, orig_h) = (frame.width, frame.height);
-                        if params.region.is_none() {
+                        if params.region.is_none()
+                            && crate::screenshot::is_grim_preferred_capture_route()
+                        {
                             self.cache_desktop_size(orig_w, orig_h);
                         }
                         let encoded = tokio::task::spawn_blocking(move || {
@@ -1002,17 +998,21 @@ impl ComputerUseLinux {
                                     &base64::engine::general_purpose::STANDARD,
                                     &jpg,
                                 );
-                                let meta = serde_json::json!({
+                                let mut meta = serde_json::json!({
                                     "ok": true,
                                     "from_cache": from_cache,
                                     "frame_age_ms": age_ms,
                                     "width": w,
                                     "height": h,
-                                    "coordinate_width": orig_w,
-                                    "coordinate_height": orig_h,
                                     "bytes": jpg.len(),
                                     "source": "grim-ppm-stream",
                                 });
+                                insert_frame_coordinate_metadata(
+                                    &mut meta,
+                                    params.region.as_deref(),
+                                    orig_w,
+                                    orig_h,
+                                );
                                 CallToolResult::success(vec![
                                     ContentBlock::image(b64, "image/jpeg"),
                                     ContentBlock::text(meta.to_string()),
@@ -1054,7 +1054,9 @@ impl ComputerUseLinux {
             Ok(outcome) => {
                 let orig_w = outcome.final_frame.width;
                 let orig_h = outcome.final_frame.height;
-                if params.region.is_none() {
+                if params.region.is_none()
+                    && crate::screenshot::is_grim_preferred_capture_route()
+                {
                     self.cache_desktop_size(orig_w, orig_h);
                 }
                 let mut meta = serde_json::json!({
@@ -1064,9 +1066,13 @@ impl ComputerUseLinux {
                     "changed_ratio": outcome.changed_ratio,
                     "elapsed_ms": outcome.elapsed_ms,
                     "frames_checked": outcome.frames_checked,
-                    "coordinate_width": orig_w,
-                    "coordinate_height": orig_h,
                 });
+                insert_frame_coordinate_metadata(
+                    &mut meta,
+                    params.region.as_deref(),
+                    orig_w,
+                    orig_h,
+                );
                 if let (Some(obj), Some(reason)) = (meta.as_object_mut(), outcome.interrupted_by) {
                     obj.insert(
                         "interrupted_by".to_string(),
@@ -2616,7 +2622,6 @@ impl ComputerUseLinux {
                 });
             }
         }
-        let element_targeted = params.x.zip(params.y).is_none();
         let target = match self.resolve_click_target(&params) {
             Ok(target) => target,
             Err(message) => {
@@ -2711,15 +2716,15 @@ impl ComputerUseLinux {
                     }
                 },
             },
-            ClickTarget::Coordinates(..)
-                if element_targeted && element_bounds_are_window_relative() =>
+            ClickTarget::ElementBounds { .. } | ClickTarget::ElementPoint { .. }
+                if element_bounds_are_window_relative() =>
             {
                 return Json(ActionOutput {
                     ok: false,
                     implemented: true,
                     action: "click".to_string(),
                     message: format!(
-                        "The element has no click-equivalent AT-SPI action. {WINDOW_RELATIVE_BOUNDS_HINT}"
+                        "The element cannot be clicked by AT-SPI coordinates. {WINDOW_RELATIVE_BOUNDS_HINT}"
                     ),
                     received,
                 });
@@ -2971,7 +2976,7 @@ impl ComputerUseLinux {
                 }
                 Err(error) => {
                     self.clear_portal_pointer_session(&session);
-                    if !crate::remote_desktop::is_portal_session_gone_error(&error) {
+                    if !crate::remote_desktop::can_retry_portal_input_error(&error) {
                         return Json(with_notes(
                             portal_action_error("click", error, received),
                             portal_off_screen_note.clone(),
@@ -3780,7 +3785,7 @@ impl ComputerUseLinux {
                 }
                 Ok(Err(error)) => {
                     self.clear_portal_pointer_session(&session);
-                    if crate::remote_desktop::is_portal_session_gone_error(&error) {
+                    if crate::remote_desktop::can_retry_portal_input_error(&error) {
                         if let Some(guard) = returned_guard {
                             input_guard = guard;
                         } else {
@@ -4168,7 +4173,7 @@ impl ComputerUseLinux {
                 }
                 Err(error) => {
                     self.clear_portal_pointer_session(&session);
-                    if !crate::remote_desktop::is_portal_session_gone_error(&error) {
+                    if !crate::remote_desktop::can_retry_portal_input_error(&error) {
                         return Json(with_notes(
                             portal_action_error("drag", error, received),
                             portal_notes,
@@ -4573,7 +4578,7 @@ impl ComputerUseLinux {
                             Err(error) => {
                                 self.clear_portal_keyboard_session(&session);
                                 if attempt == 0
-                                    && crate::remote_desktop::is_portal_session_gone_error(&error)
+                                    && crate::remote_desktop::can_retry_portal_input_error(&error)
                                 {
                                     continue;
                                 }
@@ -5253,7 +5258,7 @@ impl ComputerUseLinux {
                         Err(error) => {
                             self.clear_portal_keyboard_session(&session);
                             if attempt == 0
-                                && crate::remote_desktop::is_portal_session_gone_error(&error)
+                                && crate::remote_desktop::can_retry_portal_input_error(&error)
                             {
                                 continue;
                             }
@@ -12591,6 +12596,32 @@ fn trimmed_nonempty(value: Option<&str>) -> Option<&str> {
 }
 
 const WINDOW_RELATIVE_BOUNDS_HINT: &str = "On niri, AT-SPI element bounds are relative to the app window and niri reports no position for tiled windows, so an element cannot be converted to a pointer position. Take a screenshot of the window and pass x/y with relative=true from it, or use perform_action, or focus_element followed by press_key.";
+
+fn insert_frame_coordinate_metadata(
+    meta: &mut serde_json::Value,
+    region: Option<&str>,
+    orig_w: u32,
+    orig_h: u32,
+) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    if let Some(region_str) = region {
+        if let Some((rx, ry, rw, rh)) = crate::frame_stream::parse_grim_region(region_str) {
+            obj.insert("region_x".to_string(), serde_json::json!(rx));
+            obj.insert("region_y".to_string(), serde_json::json!(ry));
+            obj.insert("region_width".to_string(), serde_json::json!(rw));
+            obj.insert("region_height".to_string(), serde_json::json!(rh));
+            if rw > 0 {
+                let scale = orig_w as f64 / rw as f64;
+                obj.insert("scale".to_string(), serde_json::json!(scale));
+            }
+        }
+    } else {
+        obj.insert("coordinate_width".to_string(), serde_json::json!(orig_w));
+        obj.insert("coordinate_height".to_string(), serde_json::json!(orig_h));
+    }
+}
 
 /// Wayland clients report AT-SPI extents relative to their own surface, and
 /// niri does not report where a tiled window is. Element bounds therefore are
@@ -20755,6 +20786,7 @@ esac
                 command_name: "bash".to_string(),
                 command_line: "bash".to_string(),
                 cwd: None,
+                raw_command_line: None,
             },
             active_process: None,
             process_count: 1,
@@ -30337,5 +30369,95 @@ mod tree_page_search_tests {
         .await;
         assert!(stale.nodes.is_empty());
         assert_eq!(stale.snapshot_id, None);
+    }
+
+    #[test]
+    fn niri_right_click_on_atspi_element_refuses_window_relative_bounds() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("server::tree_page_search_tests::niri_right_click_on_atspi_element_child")
+            .arg("--test-threads=1")
+            .env("XDG_CURRENT_DESKTOP", "niri")
+            .env("COMPUTER_USE_LINUX_OVERLAY", "0");
+        let output = crate::command_runner::output_blocking_with_timeout(
+            &mut command,
+            "niri right-click AT-SPI bounds regression",
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "child test must run: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated environment subprocess; invoked by niri_right_click_on_atspi_element_refuses_window_relative_bounds"]
+    async fn niri_right_click_on_atspi_element_child() {
+        let (backend, _) = backend(false);
+        let mut node = results_page().into_iter().next().unwrap();
+        node.index = 0;
+        node.bounds = Some(crate::atspi_tree::Bounds {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 40,
+        });
+        node.actions.clear();
+        let snapshot_id = backend.cache_snapshot(&[node], None);
+
+        // Right-clicking an AT-SPI element cannot use the primary click action and
+        // falls back to ClickTarget::ElementBounds; on niri those bounds are
+        // window-relative and MUST be refused with WINDOW_RELATIVE_BOUNDS_HINT.
+        let params: ClickParams = serde_json::from_value(serde_json::json!({
+            "element_index": 0,
+            "snapshot_id": snapshot_id,
+            "button": "right"
+        }))
+        .unwrap();
+        let result = backend.click(Parameters(params)).await.unwrap();
+        let structured = result
+            .structured_content
+            .expect("click result should carry structured ActionOutput");
+        assert_eq!(
+            structured["ok"], false,
+            "niri right-click on AT-SPI element must be refused: {structured}"
+        );
+        let message = structured["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(WINDOW_RELATIVE_BOUNDS_HINT),
+            "expected WINDOW_RELATIVE_BOUNDS_HINT in message, got: {message}"
+        );
+    }
+
+    #[test]
+    fn frame_coordinate_metadata_handles_region_origin_scale_and_full_desktop() {
+        let mut region_meta = serde_json::json!({ "ok": true });
+        insert_frame_coordinate_metadata(&mut region_meta, Some("100,200 400x300"), 800, 600);
+        assert_eq!(region_meta["region_x"], 100);
+        assert_eq!(region_meta["region_y"], 200);
+        assert_eq!(region_meta["region_width"], 400);
+        assert_eq!(region_meta["region_height"], 300);
+        assert_eq!(region_meta["scale"], 2.0);
+        assert!(
+            region_meta.get("coordinate_width").is_none(),
+            "region frame must not emit misleading full-desktop coordinate_width"
+        );
+
+        let mut full_meta = serde_json::json!({ "ok": true });
+        insert_frame_coordinate_metadata(&mut full_meta, None, 1920, 1080);
+        assert_eq!(full_meta["coordinate_width"], 1920);
+        assert_eq!(full_meta["coordinate_height"], 1080);
+        assert!(full_meta.get("region_x").is_none());
     }
 }

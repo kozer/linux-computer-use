@@ -1198,8 +1198,8 @@ impl App {
                 AnnotationKind::Arrow => {
                     let p2 = self.logical_point(
                         (
-                            ann.spec.x2.unwrap_or(ann.spec.x + 80),
-                            ann.spec.y2.unwrap_or(ann.spec.y + 80),
+                            ann.spec.x2.unwrap_or(ann.spec.x.saturating_add(80)),
+                            ann.spec.y2.unwrap_or(ann.spec.y.saturating_add(80)),
                         ),
                         ann.space,
                     );

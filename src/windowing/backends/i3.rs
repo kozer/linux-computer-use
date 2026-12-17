@@ -6,10 +6,11 @@ use crate::windowing::registry::BackendProbe;
 use crate::windowing::types::{WindowBounds, WindowInfo, MAX_WINDOW_ID};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use std::{env, fs, os::unix::fs::FileTypeExt, path::PathBuf, process::Command};
+use std::{env, fs, os::unix::fs::FileTypeExt, path::PathBuf, process::Command, time::Duration};
 use tokio::process::Command as TokioCommand;
 
 pub const I3_BACKEND: &str = "i3";
+const I3_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Native Wayland windows on Sway are listed as this base plus their container
 /// id. X11 ids fit in 32 bits, so the two kinds never share a `window_id`,
@@ -18,7 +19,13 @@ pub(crate) const SWAY_CONTAINER_ID_BASE: u64 = 1 << 32;
 
 pub fn probe() -> BackendProbe {
     let program = ipc_program();
-    match i3_msg_command().args(["-t", "get_tree"]).output() {
+    let mut command = i3_msg_command();
+    command.args(["-t", "get_tree"]);
+    match command_runner::output_blocking_with_timeout(
+        &mut command,
+        &format!("probe {program} get_tree"),
+        I3_PROBE_TIMEOUT,
+    ) {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let ok = matches!(
@@ -298,23 +305,36 @@ pub(crate) fn windows_needing_xprop_pid(windows: &[WindowInfo]) -> Vec<usize> {
 }
 
 async fn hydrate_i3_window_pids(windows: &mut [WindowInfo]) {
-    for index in windows_needing_xprop_pid(windows) {
-        windows[index].pid = i3_window_pid(windows[index].window_id).await;
+    let indices = windows_needing_xprop_pid(windows);
+    if indices.is_empty() {
+        return;
+    }
+    let mut xids = Vec::with_capacity(indices.len());
+    let mut valid_indices = Vec::with_capacity(indices.len());
+    for index in indices {
+        if let Ok(xid) = u32::try_from(windows[index].window_id) {
+            xids.push(xid);
+            valid_indices.push(index);
+        }
+    }
+    if xids.is_empty() {
+        return;
+    }
+    // Read `_NET_WM_PID` for all windows in one pipelined X11 round trip rather
+    // than spawning one `xprop` subprocess per window.
+    if let Ok(pids) = crate::x11_display::with_x11_display(
+        crate::x11_display::X11_QUERY_TIMEOUT,
+        move |display| display.window_pids(&xids),
+    )
+    .await
+    {
+        for (index, pid) in valid_indices.into_iter().zip(pids) {
+            windows[index].pid = pid;
+        }
     }
 }
 
-async fn i3_window_pid(window_id: u64) -> Option<u32> {
-    let mut command = TokioCommand::new("xprop");
-    command.args(["-id", &window_id.to_string(), "_NET_WM_PID"]);
-    let output = command_runner::output(command, "query X11 window pid")
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_xprop_pid(&String::from_utf8_lossy(&output.stdout))
-}
-
+#[cfg(test)]
 pub(crate) fn parse_xprop_pid(output: &str) -> Option<u32> {
     output.split('=').nth(1)?.trim().parse::<u32>().ok()
 }
