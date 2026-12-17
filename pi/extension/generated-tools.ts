@@ -7,9 +7,9 @@ export interface GeneratedMcpToolDefinition {
 	annotations: Record<string, unknown>;
 }
 
-export const GENERATED_SERVER_VERSION = "0.7.68";
-export const GENERATED_TOOL_CATALOG_HASH = "a7527e977257abd2554817040a3196b0a39f2d6b0349d31cce28352a2e5953c0";
-export const GENERATED_SHELL_TOOL_CATALOG_HASH = "082b2cc96551dbcfa5158f220235b1069b6d44f09d43817f169e4d740dd3953e";
+export const GENERATED_SERVER_VERSION = "0.7.72";
+export const GENERATED_TOOL_CATALOG_HASH = "a4644d3b7be9807a7c9dd67ecd6ea6e931059304d19d9ba8adb27ded89d8d01d";
+export const GENERATED_SHELL_TOOL_CATALOG_HASH = "e9681ce0b947a1c0134824e2b92ba4cb01c124b22219754f1fe8dfd6e0243d86";
 export const GENERATED_MCP_TOOLS =
 [
   {
@@ -152,7 +152,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -465,7 +465,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -749,7 +749,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -872,7 +872,7 @@ export const GENERATED_MCP_TOOLS =
       "properties": {
         "app_id": {
           "default": null,
-          "description": "Application id. Also scopes the accessibility tree when it matches an\nAT-SPI root.",
+          "description": "Application id from list_windows, ignoring ASCII case. A trailing\n.desktop is optional (org.gnome.Calculator matches\norg.gnome.Calculator.desktop), and a name without dots matches the last\npart (Calculator). Also scopes the accessibility tree when it matches\nan AT-SPI root.",
           "type": [
             "string",
             "null"
@@ -1356,7 +1356,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -1635,7 +1635,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -1717,7 +1717,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, kp_enter (keypad Enter), escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors) or CreateSession fails before any consent dialog, chords go through wtype instead; a request the user cancels in the portal dialog is never replayed. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma every key in a portal chord is a physical keycode. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. On an element, only keys that mean an action map (Enter or space on a button or menu item, space on a check box, radio button or toggle, Enter on a link or a single-line field with an activate action); others have no route there. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, kp_enter (keypad Enter), escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors) or CreateSession fails before any consent dialog, chords go through wtype instead; a request the user cancels in the portal dialog is never replayed. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma and COSMIC every key in a portal chord is a physical keycode, so a remapped modifier key is not followed there. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. On an element, only keys that mean an action map (Enter or space on a button or menu item, space on a check box, radio button or toggle, Enter on a link or a single-line field with an activate action); others have no route there. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
         "KeyboardDelivery": {
@@ -1922,7 +1922,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -2024,6 +2024,56 @@ export const GENERATED_MCP_TOOLS =
       "type": "object"
     },
     "name": "press_key"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Close this server's RemoteDesktop portal session and delete its saved grant, so the next action through the portal opens a new portal dialog. Use it when a pointer action is refused because the session shares only some monitors: after the reset, share every monitor the task needs in the new dialog. devices picks what to reset: \"pointer\" (default; the pointer session is the only one that selects monitors), \"keyboard\" (the keyboard and keyboard+clipboard sessions), or \"all\". The saved grant is the restore token kept with COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1. Sends no input and does not restart the server.",
+    "inputSchema": {
+      "$defs": {
+        "PortalResetDevices": {
+          "description": "Which RemoteDesktop portal sessions reset_portal_session closes.",
+          "oneOf": [
+            {
+              "const": "pointer",
+              "description": "The pointer session, the only one that selects monitors.",
+              "type": "string"
+            },
+            {
+              "const": "keyboard",
+              "description": "The keyboard and keyboard+clipboard sessions.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Pointer, keyboard and keyboard+clipboard.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "devices": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortalResetDevices"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"pointer\" (default), \"keyboard\" or \"all\"."
+        }
+      },
+      "type": "object"
+    },
+    "name": "reset_portal_session"
   },
   {
     "annotations": {
@@ -2170,7 +2220,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -2349,7 +2399,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; outside Hyprland background mode, a target without known bounds is refused, so pass full_screen=true there. Pass monitor (a 0-based index in reading order: rows of monitors top to bottom, each row left to right) instead to capture one monitor at its own resolution, so a wide multi-monitor span is not shrunk to fit max_width; the caption then adds monitor, monitor_count, monitor_x and monitor_y, the monitor's origin in full-desktop click coordinates. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
+    "description": "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; on niri with no forced screenshot backend, a target without usable bounds uses screenshot-window, which shows a desktop notification on every call and replaces the clipboard (restored only if it still contains the captured PNG; clipboard_note in the caption says when it was not); outside Hyprland background mode and niri, a target without known bounds is refused, so pass full_screen=true there. Pass monitor (a 0-based index in reading order: rows of monitors top to bottom, each row left to right) instead to capture one monitor at its own resolution, so a wide multi-monitor span is not shrunk to fit max_width; the caption then adds monitor, monitor_count, monitor_x and monitor_y, the monitor's origin in full-desktop click coordinates. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
     "inputSchema": {
       "$defs": {
         "ScreenshotOutputFormat": {
@@ -2447,7 +2497,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "raise_window": {
           "default": null,
-          "description": "Raise the targeted window before capture (default true). Ignored without\na window target.",
+          "description": "Raise the targeted window before capture (default true). Ignored without\na window target. On Umbriel, `raise_window=false` captures unfocused,\noccluded, or hidden-workspace windows directly via `grim -T`\n(`umbriel-grim-toplevel`) when `grim` is installed and no screenshot\nbackend is forced.",
           "type": [
             "boolean",
             "null"
@@ -2700,7 +2750,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -2953,7 +3003,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",
@@ -3276,7 +3326,7 @@ export const GENERATED_MCP_TOOLS =
               "type": "null"
             }
           ],
-          "description": "Capture and return a post-action screenshot in the same result: `true` or\n`\"screen\"` captures the full desktop; `\"window\"` crops to the action's\ntarget window (or the focused window when untargeted); `false` disables capture."
+          "description": "After the action, `true` or `\"screen\"` captures the desktop, `\"window\"` the\ntarget or focused window, and `false` disables capture.\nThe niri window fallback shows a desktop notification and replaces the\nclipboard. We restore it only if it still holds the captured PNG."
         },
         "screenshot_file_path": {
           "description": "Save the post-action screenshot to this absolute path instead of\nreturning it as image content; needs screenshot_after. The parent\ndirectory must exist, and the extension must match format (.png, or\n.jpg/.jpeg for jpeg). The file must not exist: file output creates a\nnew file and never replaces one. Refused over HTTP (mcp --listen). A\nfailed write is reported in screenshot_error, and the action's ok stays\ntrue.",

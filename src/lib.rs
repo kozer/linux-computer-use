@@ -23,6 +23,7 @@ pub mod indicator;
 mod input_hold;
 mod keyboard;
 mod keyboard_keymap;
+mod niri_clipboard;
 mod niri_pointer;
 mod pixelflux;
 mod pointer_path;
@@ -63,8 +64,9 @@ pub mod atspi_tree {
 pub mod diagnostics {
     pub use crate::diagnostics_impl::{
         doctor_report, hydrate_session_bus_env, init_session_bus_env_at_startup,
-        AccessibilityReport, CapabilityMap, Check, DoctorReport, InputReport, PlatformReport,
-        PortalReport, PreferredBackends, ReadinessReport, ScreenshotCaptureStatus, WindowingReport,
+        AccessibilityReport, CapabilityMap, Check, DoctorReport, InputReport,
+        LastScreenshotCapture, PlatformReport, PortalReport, PreferredBackends, ReadinessReport,
+        ScreenshotCaptureStatus, WindowingReport,
     };
     pub(crate) use crate::diagnostics_impl::{
         apply_resolved_session_env_std, apply_resolved_session_env_tokio, session_dbus_connection,
