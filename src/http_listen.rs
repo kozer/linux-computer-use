@@ -12,13 +12,19 @@ use hyper_util::service::TowerToHyperService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use sha2::Digest;
+use std::io::Read as _;
 use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Semaphore;
 
 /// Idle sessions close after this; rmcp's 300 s default drops agents that pause.
 const SESSION_KEEP_ALIVE: Duration = Duration::from_secs(3600);
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONCURRENT_REQUESTS: usize = 64;
 
 pub(crate) struct ListenConfig {
     pub addr: SocketAddr,
@@ -28,6 +34,44 @@ pub(crate) struct ListenConfig {
 
 pub(crate) fn token_digest(token: &str) -> [u8; 32] {
     sha2::Sha256::digest(token.as_bytes()).into()
+}
+
+pub(crate) fn read_private_token_file(path: &Path) -> Result<String> {
+    const FILE_VAR: &str = "COMPUTER_USE_LINUX_MCP_TOKEN_FILE";
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| anyhow::anyhow!("could not read {FILE_VAR} ({}): {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| anyhow::anyhow!("could not read {FILE_VAR} ({}): {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "{FILE_VAR} ({}) must be a regular file",
+            path.display()
+        );
+    }
+    let expected_uid = unsafe { libc::geteuid() };
+    if meta.uid() != expected_uid {
+        anyhow::bail!(
+            "{FILE_VAR} ({}) is owned by uid {} (expected {})",
+            path.display(),
+            meta.uid(),
+            expected_uid
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "{FILE_VAR} ({}) has overly permissive mode {mode:04o}; expected 0600 or 0400 (not group/world accessible)",
+            path.display()
+        );
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|error| anyhow::anyhow!("could not read {FILE_VAR} ({}): {error}", path.display()))?;
+    Ok(contents)
 }
 
 /// Reads the bearer token, then removes both variables so children do not inherit them.
@@ -42,12 +86,7 @@ pub(crate) fn load_listen_token() -> Result<String> {
         (Some(_), Some(_)) => {
             anyhow::bail!("set only one of {FILE_VAR} and {TOKEN_VAR}")
         }
-        (Some(path), None) => std::fs::read_to_string(&path).map_err(|error| {
-            anyhow::anyhow!(
-                "could not read {FILE_VAR} ({}): {error}",
-                std::path::Path::new(&path).display()
-            )
-        })?,
+        (Some(path), None) => read_private_token_file(Path::new(&path))?,
         (None, Some(value)) => value.to_string_lossy().into_owned(),
         (None, None) => String::new(),
     };
@@ -128,24 +167,43 @@ pub(crate) async fn serve_http(server: ComputerUseLinux, config: ListenConfig) -
         Arc::new(session_manager),
         http_config,
     );
+    let request_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let app = Router::new()
         .nest_service("/mcp", service)
         .layer(middleware::from_fn(
-            move |request: Request, next: Next| async move {
-                if bearer_matches(request.headers().get(AUTHORIZATION), &digest) {
-                    next.run(request).await
-                } else {
-                    unauthorized()
+            move |request: Request, next: Next| {
+                let request_limit = Arc::clone(&request_limit);
+                async move {
+                    let Ok(_permit) = request_limit.try_acquire_owned() else {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "too many concurrent requests")
+                            .into_response();
+                    };
+                    if bearer_matches(request.headers().get(AUTHORIZATION), &digest) {
+                        next.run(request).await
+                    } else {
+                        unauthorized()
+                    }
                 }
             },
         ));
     let service = TowerToHyperService::new(app);
+    let connection_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut connections = tokio::task::JoinSet::new();
     let signal = loop {
+        let permit = tokio::select! {
+            permit = Arc::clone(&connection_limit).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break libc::SIGTERM,
+            },
+            _ = terminate.recv() => break libc::SIGTERM,
+            _ = interrupt.recv() => break libc::SIGINT,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+        };
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => stream,
                 Err(error) => {
+                    drop(permit);
                     // Usually fd exhaustion; back off instead of spinning, as axum::serve does.
                     eprintln!("[computer-use-linux] accept failed: {error}");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -155,11 +213,15 @@ pub(crate) async fn serve_http(server: ComputerUseLinux, config: ListenConfig) -
             _ = terminate.recv() => break libc::SIGTERM,
             _ = interrupt.recv() => break libc::SIGINT,
             // Drop finished connections so the set does not grow for the server's lifetime.
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {
+                drop(permit);
+                continue;
+            }
         };
         let service = service.clone();
         let shutdown = shutdown.clone();
         connections.spawn(async move {
+            let _permit = permit;
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
@@ -229,8 +291,10 @@ mod tests {
     const TOKEN_VAR: &str = "COMPUTER_USE_LINUX_MCP_TOKEN";
 
     fn temp_token(name: &str, content: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("cul-token-{}-{name}", std::process::id()));
         std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         path
     }
 
@@ -315,5 +379,25 @@ mod tests {
             validate_listen(&config(addr, &[]), false).unwrap();
         }
         validate_listen(&config("0.0.0.0:5200", &["a.svc"]), false).unwrap();
+    }
+
+    #[test]
+    fn token_file_rejects_group_or_world_readable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_token("perms", "topsecret\n");
+        for bad_mode in [0o644, 0o640, 0o604, 0o660] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = read_private_token_file(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("overly permissive"),
+                "mode {bad_mode:04o} should be rejected, got: {err}"
+            );
+        }
+        for good_mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(good_mode)).unwrap();
+            assert_eq!(read_private_token_file(&path).unwrap(), "topsecret\n");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

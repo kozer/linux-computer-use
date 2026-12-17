@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -168,7 +167,7 @@ impl ReplSession {
             }
         }
         let worker_restarted = if guard.worker.is_none() {
-            match spawn_repl_worker() {
+            match spawn_repl_worker().await {
                 Ok(worker) => {
                     let was_restarted = guard.had_worker_before || guard.restarted_pending;
                     guard.worker = Some(worker);
@@ -263,40 +262,47 @@ fn resolve_node_binary() -> PathBuf {
 
 /// The flag that turns on Node's permission model: `--permission` on Node 22.13+,
 /// `--experimental-permission` on Node 20 and early 22, none before that.
-fn node_permission_flag(node_bin: &Path) -> Option<&'static str> {
-    static CACHED: OnceLock<Option<&'static str>> = OnceLock::new();
+async fn node_permission_flag(node_bin: &Path) -> Option<&'static str> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    static CACHED: tokio::sync::OnceCell<Option<&'static str>> = tokio::sync::OnceCell::const_new();
     // Only cache for the default lookup; explicit overrides are probed directly.
-    let probe = || {
-        ["--permission", "--experimental-permission"]
-            .into_iter()
-            .find(|flag| {
-                std::process::Command::new(node_bin)
-                    .env_clear()
-                    .arg(flag)
-                    .arg("-e")
-                    .arg("")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
-            })
+    let probe = || async {
+        for flag in ["--permission", "--experimental-permission"] {
+            let mut cmd = Command::new(node_bin);
+            cmd.env_clear()
+                .arg(flag)
+                .arg("-e")
+                .arg("")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let ok = tokio::time::timeout(PROBE_TIMEOUT, cmd.status())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|s| s.success());
+            if ok {
+                return Some(flag);
+            }
+        }
+        None
     };
     if env::var(NODE_BIN_ENV).is_ok() {
-        probe()
+        probe().await
     } else {
-        *CACHED.get_or_init(probe)
+        *CACHED.get_or_init(probe).await
     }
 }
 
-fn spawn_repl_worker() -> Result<ReplWorker> {
+async fn spawn_repl_worker() -> Result<ReplWorker> {
     let node_bin = resolve_node_binary();
     let mut cmd = Command::new(&node_bin);
     // Clear the ambient environment so REPL scripts never inherit host secrets or NODE_OPTIONS.
     cmd.env_clear();
     // Node's permission model (Node 20+) refuses fs, child_process and workers. Like the flag
     // below, it is a seatbelt against mistakes, not a sandbox for hostile code.
-    if let Some(flag) = node_permission_flag(&node_bin) {
+    if let Some(flag) = node_permission_flag(&node_bin).await {
         cmd.arg(flag);
     }
     // Defence in depth, not a boundary: js is host code execution at run_shell's trust level.
@@ -1707,7 +1713,7 @@ const afterRegex = urls.length + (quoteRe.test("'") ? 1 : 0) + ratio;
 
     #[tokio::test]
     async fn js_repl_string_click_rejects_ambiguity_and_scopes_tree_cache_by_window() {
-        let mut worker = spawn_repl_worker().expect("spawn repl worker");
+        let mut worker = spawn_repl_worker().await.expect("spawn repl worker");
         let eval_req = json!({
             "type": "eval",
             "id": 1,
@@ -1855,7 +1861,7 @@ return { a: await handler(), b: await globalThis.assignExpr() };
         code: &str,
         mut reply: impl FnMut(&str, &Value) -> Value,
     ) -> (Value, Vec<(String, Value)>) {
-        let mut worker = spawn_repl_worker().expect("spawn repl worker");
+        let mut worker = spawn_repl_worker().await.expect("spawn repl worker");
         let mut payload = serde_json::to_string(
             &json!({ "type": "eval", "id": 1, "code": code, "timeoutMs": 5000 }),
         )
@@ -2371,7 +2377,7 @@ return { windowErr, errors: state.errors, hint: state.permissions_hint, cut: "a\
 
     #[tokio::test]
     async fn js_repl_hydrates_spilled_trees_and_defaults_window_handle_coords_to_relative() {
-        let mut worker = spawn_repl_worker().expect("spawn repl worker");
+        let mut worker = spawn_repl_worker().await.expect("spawn repl worker");
         let eval_req = json!({
             "type": "eval",
             "id": 1,

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -22,9 +22,12 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use xkeysym::Keysym;
 use zbus::{
+    fdo::DBusProxy,
+    message::Type as MessageType,
+    names::{BusName, OwnedUniqueName, WellKnownName},
     proxy::SignalStream,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
-    Connection, Proxy,
+    Connection, MatchRule, MessageStream, Proxy,
 };
 
 mod clipboard;
@@ -142,6 +145,14 @@ const BTN_EXTRA: i32 = 0x114;
 const BTN_FORWARD: i32 = 0x115;
 const BTN_BACK: i32 = 0x116;
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct PortalPointerSession {
     ei: Option<EiInput>,
@@ -153,6 +164,8 @@ pub struct PortalPointerSession {
     layout_from_kwin: bool,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    closed_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    _closed_watcher: Option<Arc<AbortOnDrop>>,
 }
 
 #[derive(Clone)]
@@ -162,6 +175,8 @@ pub struct PortalKeyboardSession {
     session_handle: OwnedObjectPath,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    closed_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    _closed_watcher: Option<Arc<AbortOnDrop>>,
     /// Standalone keyboard sessions always close on key-release cleanup.
     /// Shared keyboard+clipboard sessions only close there if a key release
     /// fails or times out, so clean release recovery keeps the clipboard owner
@@ -445,6 +460,9 @@ async fn start_portal_pointer_session_inner(try_gnome_eis: bool) -> Result<Porta
     let permit = claim_restore_permit(&persistence, PortalDeviceKind::Pointer).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
     let mut cleanup = PortalSessionCleanup::new(connection.clone(), session_handle.clone());
+    let valid = Arc::new(AtomicBool::new(true));
+    let (closed_tx, closed_watcher) =
+        spawn_session_closed_watcher(&connection, &session_handle, Arc::clone(&valid)).await;
     select_pointer_devices(&connection, &session_handle, permit.as_ref()).await?;
     select_monitor_sources(&connection, &session_handle).await?;
     let (devices, streams, restore_token, _) =
@@ -525,7 +543,9 @@ async fn start_portal_pointer_session_inner(try_gnome_eis: bool) -> Result<Porta
         desktop_layout,
         layout_from_kwin,
         input_lock: portal_input_lock(),
-        valid: Arc::new(AtomicBool::new(true)),
+        valid,
+        closed_tx,
+        _closed_watcher: closed_watcher,
     })
 }
 
@@ -552,6 +572,9 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     let permit = claim_restore_permit(&persistence, PortalDeviceKind::Keyboard).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
     let mut cleanup = PortalSessionCleanup::new(connection.clone(), session_handle.clone());
+    let valid = Arc::new(AtomicBool::new(true));
+    let (closed_tx, closed_watcher) =
+        spawn_session_closed_watcher(&connection, &session_handle, Arc::clone(&valid)).await;
     select_keyboard_devices(&connection, &session_handle, permit.as_ref()).await?;
     let (devices, _, restore_token, _) =
         start_remote_desktop_session(&connection, &session_handle).await?;
@@ -569,7 +592,9 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
         connection,
         session_handle,
         input_lock: portal_input_lock(),
-        valid: Arc::new(AtomicBool::new(true)),
+        valid,
+        closed_tx,
+        _closed_watcher: closed_watcher,
         always_close_on_cleanup: true,
         closed_by_release_cleanup: Arc::new(AtomicBool::new(false)),
     })
@@ -947,29 +972,38 @@ pub(crate) async fn click(
         session.streams.clone(),
     )
     .await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
-    let (stream_id, x, y) = session.map_absolute_point(x, y)?;
-    notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
-    for _ in 0..click_count.max(1) {
-        release_guard.arm(button.evdev_code());
-        notify_pointer_button(
-            &proxy,
-            &session.session_handle,
-            button.evdev_code(),
-            POINTER_BUTTON_PRESSED,
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        notify_pointer_button(
-            &proxy,
-            &session.session_handle,
-            button.evdev_code(),
-            POINTER_BUTTON_RELEASED,
-        )
-        .await?;
-        release_guard.disarm();
+    let result: Result<()> = async {
+        let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
+        let (stream_id, x, y) = session.map_absolute_point(x, y)?;
+        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
+        for _ in 0..click_count.max(1) {
+            release_guard.arm(button.evdev_code());
+            notify_pointer_button(
+                &proxy,
+                &session.session_handle,
+                button.evdev_code(),
+                POINTER_BUTTON_PRESSED,
+            )
+            .await?;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            notify_pointer_button(
+                &proxy,
+                &session.session_handle,
+                button.evdev_code(),
+                POINTER_BUTTON_RELEASED,
+            )
+            .await?;
+            release_guard.disarm();
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    if let Err(ref error) = result {
+        if is_portal_session_gone_error(error) {
+            session.invalidate_and_close();
+        }
+    }
+    result
 }
 
 pub async fn scroll(
@@ -990,13 +1024,23 @@ pub async fn scroll(
         session.streams.clone(),
     )
     .await?;
-    if let Some((x, y)) = target_point {
-        let (stream_id, x, y) = session.map_absolute_point(x, y)?;
-        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
-    }
+    let result: Result<()> = async {
+        if let Some((x, y)) = target_point {
+            let (stream_id, x, y) = session.map_absolute_point(x, y)?;
+            notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y)
+                .await?;
+        }
 
-    let (axis, steps) = portal_scroll_axis_steps(direction, steps, portal_scroll_polarity());
-    notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps).await
+        let (axis, steps) = portal_scroll_axis_steps(direction, steps, portal_scroll_polarity());
+        notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps).await
+    }
+    .await;
+    if let Err(ref error) = result {
+        if is_portal_session_gone_error(error) {
+            session.invalidate_and_close();
+        }
+    }
+    result
 }
 
 /// Wayland axis signs for `NotifyPointerAxisDiscrete`: negative means up/left,
@@ -1082,48 +1126,57 @@ pub(crate) async fn drag(
         session.streams.clone(),
     )
     .await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
-    let start = (start_x, start_y);
-    let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
-    // Endpoints must be shared. Intermediate motion may cross a monitor gap;
-    // project it onto the nearest shared stream instead of cancelling consent.
-    session.map_absolute_point(end_x, end_y)?;
-    let points = crate::pointer_path::drag_points(start, (end_x, end_y))
-        .map(|point| {
-            drag_point_on_shared_stream(&session.streams, point)
-                .context("remote desktop portal has no usable stream for drag motion")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    notify_pointer_motion_absolute(
-        &proxy,
-        &session.session_handle,
-        start_stream,
-        start_x,
-        start_y,
-    )
-    .await?;
-    release_guard.arm(BTN_LEFT);
-    notify_pointer_button(
-        &proxy,
-        &session.session_handle,
-        BTN_LEFT,
-        POINTER_BUTTON_PRESSED,
-    )
-    .await?;
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    for (stream, x, y) in points {
-        notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y).await?;
-        tokio::time::sleep(crate::pointer_path::drag_step_delay()).await;
+    let result: Result<()> = async {
+        let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
+        let start = (start_x, start_y);
+        let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
+        // Endpoints must be shared. Intermediate motion may cross a monitor gap;
+        // project it onto the nearest shared stream instead of cancelling consent.
+        session.map_absolute_point(end_x, end_y)?;
+        let points = crate::pointer_path::drag_points(start, (end_x, end_y))
+            .map(|point| {
+                drag_point_on_shared_stream(&session.streams, point)
+                    .context("remote desktop portal has no usable stream for drag motion")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        notify_pointer_motion_absolute(
+            &proxy,
+            &session.session_handle,
+            start_stream,
+            start_x,
+            start_y,
+        )
+        .await?;
+        release_guard.arm(BTN_LEFT);
+        notify_pointer_button(
+            &proxy,
+            &session.session_handle,
+            BTN_LEFT,
+            POINTER_BUTTON_PRESSED,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        for (stream, x, y) in points {
+            notify_pointer_motion_absolute(&proxy, &session.session_handle, stream, x, y).await?;
+            tokio::time::sleep(crate::pointer_path::drag_step_delay()).await;
+        }
+        notify_pointer_button(
+            &proxy,
+            &session.session_handle,
+            BTN_LEFT,
+            POINTER_BUTTON_RELEASED,
+        )
+        .await?;
+        release_guard.disarm();
+        Ok(())
     }
-    notify_pointer_button(
-        &proxy,
-        &session.session_handle,
-        BTN_LEFT,
-        POINTER_BUTTON_RELEASED,
-    )
-    .await?;
-    release_guard.disarm();
-    Ok(())
+    .await;
+    if let Err(ref error) = result {
+        if is_portal_session_gone_error(error) {
+            session.invalidate_and_close();
+        }
+    }
+    result
 }
 
 pub(crate) async fn type_text_with_keysyms(
@@ -1134,16 +1187,25 @@ pub(crate) async fn type_text_with_keysyms(
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
-    for keysym in keysyms {
-        release_guard.push(PortalKey::Keysym(*keysym));
-        notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED).await?;
-        release_guard.pop();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let result: Result<()> = async {
+        let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
+        for keysym in keysyms {
+            release_guard.push(PortalKey::Keysym(*keysym));
+            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED).await?;
+            release_guard.pop();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    if let Err(ref error) = result {
+        if is_portal_session_gone_error(error) {
+            session.invalidate_and_close();
+        }
+    }
+    result
 }
 
 pub(crate) async fn press_keycode_chord(
@@ -1174,21 +1236,30 @@ pub(crate) async fn press_key_chord(
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
-    for modifier in modifiers {
-        release_guard.push(*modifier);
-        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
-    }
-    release_guard.push(key);
-    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_PRESSED).await?;
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
-    release_guard.pop();
-    for modifier in modifiers.iter().rev() {
-        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+    let result: Result<()> = async {
+        let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
+        for modifier in modifiers {
+            release_guard.push(*modifier);
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
+        }
+        release_guard.push(key);
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_PRESSED).await?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
         release_guard.pop();
+        for modifier in modifiers.iter().rev() {
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+            release_guard.pop();
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    if let Err(ref error) = result {
+        if is_portal_session_gone_error(error) {
+            session.invalidate_and_close();
+        }
+    }
+    result
 }
 
 impl PointerReleaseGuard {
@@ -1377,11 +1448,21 @@ impl PortalPointerSession {
     }
 
     pub(crate) fn invalidate_and_close(&self) {
+        let _ = self.closed_tx.send(true);
         invalidate_and_close(&self.valid, &self.connection, &self.session_handle);
     }
 
     pub(crate) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.valid, &other.valid)
+    }
+
+    pub(crate) fn closed_watch(&self) -> (Weak<AtomicBool>, tokio::sync::watch::Receiver<bool>) {
+        (Arc::downgrade(&self.valid), self.closed_tx.subscribe())
+    }
+
+    pub(crate) fn same_valid_weak(&self, weak: &Weak<AtomicBool>) -> bool {
+        weak.upgrade()
+            .is_some_and(|other| Arc::ptr_eq(&self.valid, &other))
     }
 
     fn ensure_valid(&self) -> Result<()> {
@@ -1460,11 +1541,21 @@ impl PortalKeyboardSession {
     }
 
     pub(crate) fn invalidate_and_close(&self) {
+        let _ = self.closed_tx.send(true);
         invalidate_and_close(&self.valid, &self.connection, &self.session_handle);
     }
 
     pub(crate) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.valid, &other.valid)
+    }
+
+    pub(crate) fn closed_watch(&self) -> (Weak<AtomicBool>, tokio::sync::watch::Receiver<bool>) {
+        (Arc::downgrade(&self.valid), self.closed_tx.subscribe())
+    }
+
+    pub(crate) fn same_valid_weak(&self, weak: &Weak<AtomicBool>) -> bool {
+        weak.upgrade()
+            .is_some_and(|other| Arc::ptr_eq(&self.valid, &other))
     }
 
     pub(crate) async fn wait_for_release_cleanup(&self) {
@@ -2300,13 +2391,12 @@ fn remove_token_file(path: &Path) -> io::Result<()> {
 
 async fn create_remote_desktop_session(connection: &Connection) -> Result<OwnedObjectPath> {
     let remote_proxy = remote_desktop_proxy(connection).await?;
-    let (request_path, mut response_stream) =
-        portal_request_stream(connection, "rd_create").await?;
+    let mut subscription = portal_request_stream(connection, "rd_create").await?;
     let session_token = request_token("rd_session");
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert(
         "handle_token",
-        Value::from(last_path_component(&request_path)),
+        Value::from(last_path_component(&subscription.request_path)),
     );
     options.insert("session_handle_token", Value::from(session_token.as_str()));
 
@@ -2318,7 +2408,7 @@ async fn create_remote_desktop_session(connection: &Connection) -> Result<OwnedO
     .context("RemoteDesktop CreateSession call timed out")?
     .context("RemoteDesktop CreateSession call failed")?;
     let (response_code, results) =
-        await_portal_response(connection, handle, &request_path, &mut response_stream).await?;
+        await_portal_response(connection, handle, &mut subscription).await?;
     if response_code != 0 {
         return Err(portal_refusal(PortalStep::CreateSession, response_code));
     }
@@ -2365,14 +2455,13 @@ async fn select_devices(
     permit: Option<&RestorePermit>,
 ) -> Result<()> {
     let remote_proxy = remote_desktop_proxy(connection).await?;
-    let (request_path, mut response_stream) =
-        portal_request_stream(connection, request_prefix).await?;
+    let mut subscription = portal_request_stream(connection, request_prefix).await?;
     let requested =
         device_select_persistence(permit.is_some(), permit.and_then(RestorePermit::token));
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert(
         "handle_token",
-        Value::from(last_path_component(&request_path)),
+        Value::from(last_path_component(&subscription.request_path)),
     );
     options.insert("types", Value::from(device_types));
     if let Some(mode) = requested.persist_mode {
@@ -2390,7 +2479,7 @@ async fn select_devices(
     .context("RemoteDesktop SelectDevices call timed out")?
     .context("RemoteDesktop SelectDevices call failed")?;
     let (response_code, _) =
-        await_portal_response(connection, handle, &request_path, &mut response_stream).await?;
+        await_portal_response(connection, handle, &mut subscription).await?;
     if response_code != 0 {
         return Err(portal_refusal(PortalStep::SelectDevices, response_code));
     }
@@ -2409,13 +2498,12 @@ fn insert_screencast_source_options<'a>(
 
 async fn select_monitor_sources(connection: &Connection, session: &OwnedObjectPath) -> Result<()> {
     let screencast_proxy = screencast_proxy(connection).await?;
-    let (request_path, mut response_stream) =
-        portal_request_stream(connection, "rd_sources").await?;
+    let mut subscription = portal_request_stream(connection, "rd_sources").await?;
     // Persistence stays on RemoteDesktop.SelectDevices. persist_mode or
     // restore_token here makes the portal reject the call: "Remote desktop
     // sessions cannot persist".
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    insert_screencast_source_options(&mut options, last_path_component(&request_path));
+    insert_screencast_source_options(&mut options, last_path_component(&subscription.request_path));
 
     let handle: OwnedObjectPath = tokio::time::timeout(
         PORTAL_CALL_TIMEOUT,
@@ -2425,7 +2513,7 @@ async fn select_monitor_sources(connection: &Connection, session: &OwnedObjectPa
     .context("ScreenCast SelectSources call timed out for remote desktop session")?
     .context("ScreenCast SelectSources call failed for remote desktop session")?;
     let (response_code, _) =
-        await_portal_response(connection, handle, &request_path, &mut response_stream).await?;
+        await_portal_response(connection, handle, &mut subscription).await?;
     if response_code != 0 {
         return Err(portal_refusal(PortalStep::SelectSources, response_code));
     }
@@ -2437,11 +2525,11 @@ async fn start_remote_desktop_session(
     session: &OwnedObjectPath,
 ) -> Result<(u32, Vec<PortalStream>, ParsedRestoreToken, bool)> {
     let remote_proxy = remote_desktop_proxy(connection).await?;
-    let (request_path, mut response_stream) = portal_request_stream(connection, "rd_start").await?;
+    let mut subscription = portal_request_stream(connection, "rd_start").await?;
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert(
         "handle_token",
-        Value::from(last_path_component(&request_path)),
+        Value::from(last_path_component(&subscription.request_path)),
     );
 
     let handle: OwnedObjectPath = tokio::time::timeout(
@@ -2452,7 +2540,7 @@ async fn start_remote_desktop_session(
     .context("RemoteDesktop Start call timed out")?
     .context("RemoteDesktop Start call failed")?;
     let (response_code, results) =
-        await_portal_response(connection, handle, &request_path, &mut response_stream).await?;
+        await_portal_response(connection, handle, &mut subscription).await?;
     if response_code != 0 {
         return Err(portal_refusal(PortalStep::Start, response_code));
     }
@@ -2734,58 +2822,201 @@ async fn screencast_proxy(connection: &Connection) -> Result<Proxy<'_>> {
     .context("failed to create ScreenCast portal proxy")
 }
 
-async fn portal_request_stream<'a>(
-    connection: &'a Connection,
+pub(crate) fn is_portal_session_gone_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(zbus::Error::MethodError(name, _, _)) = cause.downcast_ref::<zbus::Error>() {
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn portal_service_owner(connection: &Connection) -> Option<OwnedUniqueName> {
+    let dbus = DBusProxy::new(connection).await.ok()?;
+    let name = BusName::try_from(PORTAL_DESKTOP_SERVICE).ok()?;
+    if let Ok(owner) = dbus.get_name_owner(name.clone()).await {
+        return Some(owner);
+    }
+    if let Ok(well_known) = WellKnownName::try_from(PORTAL_DESKTOP_SERVICE) {
+        let _ = dbus.start_service_by_name(well_known, 0).await;
+    }
+    dbus.get_name_owner(name).await.ok()
+}
+
+async fn spawn_session_closed_watcher(
+    connection: &Connection,
+    session_handle: &OwnedObjectPath,
+    valid: Arc<AtomicBool>,
+) -> (
+    Arc<tokio::sync::watch::Sender<bool>>,
+    Option<Arc<AbortOnDrop>>,
+) {
+    let (closed_tx, _rx) = tokio::sync::watch::channel(false);
+    let closed_tx = Arc::new(closed_tx);
+
+    let portal_owner = portal_service_owner(connection).await;
+    let rule = (|| -> Option<MatchRule<'static>> {
+        let mut builder = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(PORTAL_SESSION_INTERFACE)
+            .ok()?
+            .member("Closed")
+            .ok()?
+            .path(session_handle.as_str())
+            .ok()?;
+        if let Some(owner) = portal_owner.as_ref() {
+            builder = builder.sender(owner.clone()).ok()?;
+        }
+        Some(builder.build().to_owned())
+    })();
+
+    let Some(rule) = rule else {
+        return (closed_tx, None);
+    };
+    let Ok(mut stream) = MessageStream::for_match_rule(rule, connection, None).await else {
+        return (closed_tx, None);
+    };
+
+    let expected_path = session_handle.to_string();
+    let tx = Arc::clone(&closed_tx);
+    let task = tokio::spawn(async move {
+        while let Some(msg) = stream.next().await {
+            let Ok(msg) = msg else {
+                break;
+            };
+            let header = msg.header();
+            if let Some(expected_owner) = portal_owner.as_ref() {
+                if header.sender().map(|s| s.as_str()) != Some(expected_owner.as_str()) {
+                    continue;
+                }
+            }
+            if header.path().map(|p| p.as_str()) != Some(expected_path.as_str()) {
+                continue;
+            }
+            valid.store(false, Ordering::Release);
+            let _ = tx.send(true);
+            return;
+        }
+        valid.store(false, Ordering::Release);
+        let _ = tx.send(true);
+    });
+    (closed_tx, Some(Arc::new(AbortOnDrop(task.abort_handle()))))
+}
+
+struct PortalRequestSubscription {
+    request_path: String,
+    request_prefix: String,
+    portal_owner: Option<OwnedUniqueName>,
+    stream: MessageStream,
+}
+
+fn request_path_prefix(unique_name: &str) -> String {
+    format!(
+        "/org/freedesktop/portal/desktop/request/{}",
+        unique_name.trim_start_matches(':').replace('.', "_")
+    )
+}
+
+async fn portal_request_stream(
+    connection: &Connection,
     prefix: &str,
-) -> Result<(String, SignalStream<'a>)> {
+) -> Result<PortalRequestSubscription> {
     let unique_name = connection
         .unique_name()
         .context("session bus connection has no unique name")?;
     let token = request_token(prefix);
+    let request_prefix = request_path_prefix(unique_name.as_str());
     let request_path = request_path(unique_name.as_str(), &token);
-    let request_proxy = Proxy::new(
-        connection,
-        PORTAL_DESKTOP_SERVICE,
-        request_path.as_str(),
-        PORTAL_REQUEST_INTERFACE,
-    )
-    .await
-    .context("failed to create portal request proxy")?;
-    let response_stream = request_proxy
-        .receive_signal("Response")
+    let portal_owner = portal_service_owner(connection).await;
+    let mut rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .interface(PORTAL_REQUEST_INTERFACE)
+        .context("invalid portal request interface")?
+        .member("Response")
+        .context("invalid portal Response member")?
+        .path_namespace(request_prefix.as_str())
+        .context("invalid portal request path namespace")?;
+    if let Some(owner) = portal_owner.as_ref() {
+        rule = rule
+            .sender(owner.clone())
+            .context("invalid portal sender")?;
+    }
+    let stream = MessageStream::for_match_rule(rule.build(), connection, None)
         .await
         .context("failed to subscribe to portal request response")?;
-    Ok((request_path, response_stream))
+    Ok(PortalRequestSubscription {
+        request_path,
+        request_prefix,
+        portal_owner,
+        stream,
+    })
 }
 
 async fn await_portal_response(
     connection: &Connection,
     handle: OwnedObjectPath,
-    expected_request_path: &str,
-    response_stream: &mut SignalStream<'_>,
+    subscription: &mut PortalRequestSubscription,
 ) -> Result<(u32, HashMap<String, OwnedValue>)> {
-    if handle.as_str() != expected_request_path {
-        *response_stream = Proxy::new(
-            connection,
-            PORTAL_DESKTOP_SERVICE,
-            handle.as_str(),
-            PORTAL_REQUEST_INTERFACE,
-        )
-        .await
-        .context("failed to create returned portal request proxy")?
-        .receive_signal("Response")
-        .await
-        .context("failed to subscribe to returned portal response")?;
+    let covered_by_prefix = handle.as_str() == subscription.request_prefix
+        || handle
+            .as_str()
+            .strip_prefix(subscription.request_prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !covered_by_prefix {
+        let mut rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(PORTAL_REQUEST_INTERFACE)
+            .context("invalid portal request interface")?
+            .member("Response")
+            .context("invalid portal Response member")?
+            .path(handle.as_str())
+            .context("invalid returned portal request path")?;
+        if let Some(owner) = subscription.portal_owner.as_ref() {
+            rule = rule
+                .sender(owner.clone())
+                .context("invalid portal sender")?;
+        }
+        subscription.stream = MessageStream::for_match_rule(rule.build(), connection, None)
+            .await
+            .context("failed to subscribe to returned portal response")?;
     }
 
-    let response = tokio::time::timeout(REQUEST_TIMEOUT, response_stream.next())
-        .await
-        .context("timed out waiting for portal response")?
-        .context("portal response stream ended")?;
-    response
-        .body()
-        .deserialize()
-        .context("failed to decode portal response")
+    let owner_filter = subscription
+        .portal_owner
+        .as_ref()
+        .map(|owner| owner.as_str());
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        loop {
+            let response = subscription
+                .stream
+                .next()
+                .await
+                .context("portal response stream ended")?
+                .context("portal response stream failed")?;
+            let header = response.header();
+            if let Some(expected_owner) = owner_filter {
+                if header.sender().map(|s| s.as_str()) != Some(expected_owner) {
+                    continue;
+                }
+            }
+            if header.path().map(|p| p.as_str()) != Some(handle.as_str()) {
+                continue;
+            }
+            return response
+                .body()
+                .deserialize()
+                .context("failed to decode portal response");
+        }
+    })
+    .await
+    .context("timed out waiting for portal response")?
 }
 
 const MUTTER_DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
@@ -4440,6 +4671,149 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn session_gone_error_matches_unknown_object_and_no_reply() {
+        let unknown = anyhow::Error::new(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.UnknownObject")
+                .unwrap(),
+            Some("no such session".into()),
+            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+        ))
+        .context("wrapped");
+        let no_reply = anyhow::Error::new(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NoReply").unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+        ));
+        let other = anyhow::Error::new(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
+                .unwrap(),
+            None,
+            zbus::Message::method_call("/", "Ping").unwrap().build(&()).unwrap(),
+        ));
+        assert!(is_portal_session_gone_error(&unknown));
+        assert!(is_portal_session_gone_error(&no_reply));
+        assert!(!is_portal_session_gone_error(&other));
+        assert!(!is_portal_session_gone_error(&anyhow::anyhow!("plain error")));
+    }
+
+    #[tokio::test]
+    async fn session_closed_signal_and_fast_rewritten_portal_response_are_handled() {
+        struct RewritingPortal;
+        #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+        impl RewritingPortal {
+            async fn create_session(
+                &self,
+                _options: HashMap<String, OwnedValue>,
+                #[zbus(connection)] conn: &Connection,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+            ) -> zbus::fdo::Result<OwnedObjectPath> {
+                let sender = header.sender().expect("sender");
+                // Deliberately ignore handle_token and return a different handle
+                // under the sender's request namespace, emitting Response BEFORE
+                // returning the method reply (the exact M11 race).
+                let rewritten = request_path(sender.as_str(), "rewritten_handle_42");
+                let emitter = zbus::object_server::SignalEmitter::new(conn, rewritten.as_str())
+                    .expect("valid request path");
+                let mut results: HashMap<String, Value<'_>> = HashMap::new();
+                results.insert(
+                    "session_handle".to_string(),
+                    Value::from("/org/freedesktop/portal/desktop/session/test_session_1"),
+                );
+                emitter
+                    .emit(PORTAL_REQUEST_INTERFACE, "Response", &(0u32, results))
+                    .await
+                    .expect("emit Response before reply");
+                Ok(OwnedObjectPath::try_from(rewritten).expect("valid path"))
+            }
+        }
+
+        let dir = TempState::with_bus();
+        let address = format!("unix:path={}", dir.path.join("bus").display());
+        let config = dir.path.join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>{address}</listen>\
+                 <policy context=\"default\"><allow send_destination=\"*\"/>\
+                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>"
+            ),
+        )
+        .unwrap();
+        let mut bus = std::process::Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start private dbus-daemon");
+        let mut printed = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(bus.stdout.take().unwrap()),
+            &mut printed,
+        )
+        .unwrap();
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _bus = Bus(bus);
+
+        let portal_conn = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(PORTAL_DESKTOP_SERVICE)
+            .unwrap()
+            .serve_at(PORTAL_DESKTOP_PATH, RewritingPortal)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client_conn = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // M11: fast Response on a rewritten handle must be received without timing out.
+        let session_handle = create_remote_desktop_session(&client_conn)
+            .await
+            .expect("fast rewritten portal response must be received");
+        assert_eq!(
+            session_handle.as_str(),
+            "/org/freedesktop/portal/desktop/session/test_session_1"
+        );
+
+        // H3: org.freedesktop.portal.Session::Closed invalidates the session.
+        let valid = Arc::new(AtomicBool::new(true));
+        let (closed_tx, _watcher) =
+            spawn_session_closed_watcher(&client_conn, &session_handle, Arc::clone(&valid)).await;
+        let mut closed_rx = closed_tx.subscribe();
+        assert!(valid.load(Ordering::Acquire));
+
+        let emitter =
+            zbus::object_server::SignalEmitter::new(&portal_conn, session_handle.as_str())
+                .expect("session signal emitter");
+        emitter
+            .emit(
+                PORTAL_SESSION_INTERFACE,
+                "Closed",
+                &(HashMap::<String, Value<'_>>::new(),),
+            )
+            .await
+            .expect("emit Session::Closed");
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            closed_rx.wait_for(|closed| *closed),
+        )
+        .await
+        .expect("watcher should observe Session::Closed")
+        .unwrap();
+        assert!(!valid.load(Ordering::Acquire));
     }
 
     fn owned_portal_string(value: &str) -> OwnedValue {

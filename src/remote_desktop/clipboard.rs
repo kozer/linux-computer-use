@@ -608,6 +608,9 @@ async fn start_portal_keyboard_clipboard_session_on(
 ) -> Result<PortalClipboardSession> {
     let session_handle = create_remote_desktop_session(&connection).await?;
     let mut cleanup = PortalSessionCleanup::new(connection.clone(), session_handle.clone());
+    let valid = Arc::new(AtomicBool::new(true));
+    let (closed_tx, closed_watcher) =
+        spawn_session_closed_watcher(&connection, &session_handle, Arc::clone(&valid)).await;
     select_keyboard_devices(&connection, &session_handle, permit.as_ref()).await?;
 
     let clipboard = clipboard_proxy(&connection).await?;
@@ -670,7 +673,9 @@ async fn start_portal_keyboard_clipboard_session_on(
         connection: connection.clone(),
         session_handle: session_handle.clone(),
         input_lock: portal_input_lock(),
-        valid: Arc::new(AtomicBool::new(true)),
+        valid,
+        closed_tx,
+        _closed_watcher: closed_watcher,
         always_close_on_cleanup: false,
         closed_by_release_cleanup: Arc::new(AtomicBool::new(false)),
     };

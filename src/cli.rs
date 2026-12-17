@@ -365,13 +365,14 @@ pub(crate) async fn run_from_env() -> Result<()> {
         }
         Invocation::Run(subcommand, positionals) => (subcommand, positionals),
     };
-    // Before any thread or child exists, so removing the token variables is sound.
+    // Before any thread or child exists, so removing the token variables and
+    // hydrating the session environment once into the process are sound.
     let listen = if subcommand.name == "mcp" {
         mcp_listen_config(&positionals)?
     } else {
         None
     };
-    diagnostics::hydrate_session_bus_env();
+    diagnostics::init_session_bus_env_at_startup();
 
     match subcommand.name {
         "mcp" => server::serve_mcp(listen).await,

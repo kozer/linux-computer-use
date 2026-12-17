@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 const DESKTOP_ENV_KEYS: &[&str] = &[
@@ -508,7 +508,42 @@ fn capability_map_with_portal_keyboard(
     }
 }
 
+static RESOLVED_SESSION_ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+fn process_thread_count() -> Option<usize> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
+}
+
+fn is_single_threaded() -> bool {
+    process_thread_count() == Some(1)
+}
+
+/// Resolve and apply desktop/session environment variables once at process
+/// startup while strictly single-threaded, caching both positive and negative
+/// results so subsequent calls to [`hydrate_session_bus_env`] never mutate the
+/// process environment or re-run blocking discovery.
+pub fn init_session_bus_env_at_startup() {
+    let _ = RESOLVED_SESSION_ENV.get_or_init(|| {
+        let mut resolved = resolve_desktop_environment_map().0;
+        if is_single_threaded() {
+            apply_resolved_environment(&resolved);
+            resolved = desktop_environment();
+        }
+        resolved
+    });
+}
+
 pub fn hydrate_session_bus_env() {
+    if RESOLVED_SESSION_ENV.get().is_some() {
+        return;
+    }
+
     static HYDRATED_ENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
     let mut hydrated = HYDRATED_ENV
         .lock()
@@ -517,38 +552,97 @@ pub fn hydrate_session_bus_env() {
     if hydrated.as_ref() == Some(&current) {
         return;
     }
-    hydrate_common_command_path();
-    hydrate_desktop_env_from_process_tree();
-    let systemd_discovery_succeeded = hydrate_desktop_env_from_systemd_user();
+    let (resolved, systemd_discovery_succeeded) = resolve_desktop_environment_map();
+    // Avoid `env::set_var` data races when worker threads (tokio blocking pool,
+    // EIS, evdev) are already running. Allow single-threaded callers (and
+    // single-test `--test-threads=1` runners where libtest's main thread is
+    // parked in join) to keep backward-compatible library behavior.
+    let safe_to_mutate_env = process_thread_count().is_some_and(|n| n <= 2);
+    if safe_to_mutate_env {
+        apply_resolved_environment(&resolved);
+    } else {
+        let _ = RESOLVED_SESSION_ENV.set(resolved);
+        return;
+    }
+    let current = desktop_environment();
+    if systemd_discovery_succeeded {
+        *hydrated = Some(current);
+    }
+}
 
-    if env_var("XDG_RUNTIME_DIR").is_none() {
+fn resolve_desktop_environment_map() -> (HashMap<String, String>, bool) {
+    let mut resolved = desktop_environment();
+
+    if let Some(path) = compute_common_command_path(env::var_os("PATH").as_deref()) {
+        resolved.insert("PATH".to_string(), path);
+    }
+
+    for process_env in desktop_process_environments() {
+        for (key, value) in desktop_env_hydration_updates(&resolved, &process_env) {
+            resolved.insert(key.to_string(), value);
+        }
+        if DESKTOP_ENV_KEYS
+            .iter()
+            .all(|key| resolved.get(*key).is_some_and(|v| !v.trim().is_empty()))
+        {
+            break;
+        }
+    }
+
+    let systemd_discovery_succeeded = read_systemd_user_environment()
+        .map(|env_map| {
+            for (key, value) in desktop_env_hydration_updates(&resolved, &env_map) {
+                resolved.insert(key.to_string(), value);
+            }
+            true
+        })
+        .unwrap_or(false);
+
+    if resolved
+        .get("XDG_RUNTIME_DIR")
+        .is_none_or(|v| v.trim().is_empty())
+    {
         if let Some(runtime) = xdg_runtime_dir() {
             if runtime.exists() {
-                env::set_var("XDG_RUNTIME_DIR", runtime);
+                resolved.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
             }
         }
     }
 
-    if env_var("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        if let Some(runtime) = xdg_runtime_dir() {
+    if resolved
+        .get("DBUS_SESSION_BUS_ADDRESS")
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        let runtime = resolved
+            .get("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(xdg_runtime_dir);
+        if let Some(runtime) = runtime {
             let bus = runtime.join("bus");
             if bus.exists() {
-                env::set_var(
-                    "DBUS_SESSION_BUS_ADDRESS",
+                resolved.insert(
+                    "DBUS_SESSION_BUS_ADDRESS".to_string(),
                     format!("unix:path={}", bus.display()),
                 );
             }
         }
     }
-    let current = desktop_environment();
-    if systemd_discovery_succeeded
-        && current.contains_key("DBUS_SESSION_BUS_ADDRESS")
-        && current.contains_key("XDG_RUNTIME_DIR")
-        && current.contains_key("XDG_CURRENT_DESKTOP")
-        && current.contains_key("XDG_SESSION_TYPE")
-        && process_env_has_graphical_display(&current)
-    {
-        *hydrated = Some(current);
+
+    (resolved, systemd_discovery_succeeded)
+}
+
+fn apply_resolved_environment(resolved: &HashMap<String, String>) {
+    if let Some(path) = resolved.get("PATH") {
+        if env::var_os("PATH").as_deref() != Some(std::ffi::OsStr::new(path)) {
+            env::set_var("PATH", path);
+        }
+    }
+    for key in DESKTOP_ENV_KEYS {
+        if env_var(key).is_none() {
+            if let Some(value) = resolved.get(*key).filter(|v| !v.trim().is_empty()) {
+                env::set_var(key, value);
+            }
+        }
     }
 }
 
@@ -561,9 +655,10 @@ fn desktop_environment() -> HashMap<String, String> {
         .collect()
 }
 
-fn hydrate_common_command_path() {
-    let mut entries = env::var_os("PATH")
-        .map(|path| env::split_paths(&path).collect::<Vec<_>>())
+fn compute_common_command_path(current_path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let mut entries = current_path
+        .map(env::split_paths)
+        .map(|iter| iter.collect::<Vec<_>>())
         .unwrap_or_default();
     for path in [
         "/run/current-system/sw/bin",
@@ -576,45 +671,21 @@ fn hydrate_common_command_path() {
             entries.push(path);
         }
     }
-    if let Ok(path) = env::join_paths(entries) {
-        env::set_var("PATH", path);
-    }
+    env::join_paths(entries)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn hydrate_desktop_env_from_process_tree() {
-    for process_env in desktop_process_environments() {
-        hydrate_desktop_env_from_map(&process_env);
-
-        if DESKTOP_ENV_KEYS.iter().all(|key| env_var(key).is_some()) {
-            break;
-        }
-    }
-}
-
-fn hydrate_desktop_env_from_systemd_user() -> bool {
+fn read_systemd_user_environment() -> Option<HashMap<String, String>> {
     let mut command = Command::new("systemctl");
     command.args(["--user", "show-environment"]);
-    let Ok(output) =
+    let output =
         crate::command_runner::output_blocking(&mut command, "read systemd user environment")
-    else {
-        return false;
-    };
+            .ok()?;
     if !output.status.success() {
-        return false;
+        return None;
     }
-    let env_map = parse_line_environment(&output.stdout);
-    hydrate_desktop_env_from_map(&env_map);
-    true
-}
-
-fn hydrate_desktop_env_from_map(process_env: &HashMap<String, String>) {
-    let current_env = DESKTOP_ENV_KEYS
-        .iter()
-        .filter_map(|key| env_var(key).map(|value| ((*key).to_string(), value)))
-        .collect();
-    for (key, value) in desktop_env_hydration_updates(&current_env, process_env) {
-        env::set_var(key, value);
-    }
+    Some(parse_line_environment(&output.stdout))
 }
 
 fn desktop_env_hydration_updates(

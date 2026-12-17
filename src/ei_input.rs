@@ -24,6 +24,86 @@ pub(crate) enum Input {
     Scroll(u32, i32),
 }
 
+impl Input {
+    fn is_release(self) -> bool {
+        matches!(
+            self,
+            Input::Keysym(_, 0) | Input::Keycode(_, 0) | Input::Button(_, 0)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldInput {
+    Keysym(i32),
+    Keycode(i32),
+    Button(i32),
+}
+
+impl HeldInput {
+    fn release_input(self) -> Input {
+        match self {
+            Self::Keysym(key) => Input::Keysym(key, 0),
+            Self::Keycode(key) => Input::Keycode(key, 0),
+            Self::Button(button) => Input::Button(button, 0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeldInputs {
+    held: Vec<HeldInput>,
+}
+
+impl HeldInputs {
+    fn record(&mut self, input: Input) {
+        match input {
+            Input::Keysym(key, state) => self.set(HeldInput::Keysym(key), state != 0),
+            Input::Keycode(key, state) => self.set(HeldInput::Keycode(key), state != 0),
+            Input::Button(button, state) => self.set(HeldInput::Button(button), state != 0),
+            Input::Motion(..) | Input::Scroll(..) => {}
+        }
+    }
+
+    fn set(&mut self, item: HeldInput, pressed: bool) {
+        if pressed {
+            if !self.held.contains(&item) {
+                self.held.push(item);
+            }
+        } else {
+            self.held.retain(|existing| *existing != item);
+        }
+    }
+
+    fn drain_releases(&mut self) -> Vec<Input> {
+        self.held
+            .drain(..)
+            .rev()
+            .map(HeldInput::release_input)
+            .collect()
+    }
+}
+
+struct WorkerState {
+    connection: reis::event::Connection,
+    devices: Vec<InputDevice>,
+    held: HeldInputs,
+}
+
+impl WorkerState {
+    fn release_all(&mut self) {
+        for release in self.held.drain_releases() {
+            let _ = emit(release, &self.connection, &self.devices);
+        }
+    }
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
 struct InputDevice {
     device: Device,
     active: bool,
@@ -108,7 +188,7 @@ async fn worker(
         }
         Ok::<_, anyhow::Error>((connection, events, devices))
     };
-    let (connection, mut events, mut devices) =
+    let (connection, mut events, devices) =
         match tokio::time::timeout(Duration::from_secs(5), startup).await {
             Ok(Ok(state)) => state,
             Ok(Err(error)) => {
@@ -123,24 +203,35 @@ async fn worker(
     if ready.send(Ok(())).is_err() {
         return;
     }
+    let mut state = WorkerState {
+        connection,
+        devices,
+        held: HeldInputs::default(),
+    };
     loop {
         tokio::select! {
             biased;
             event = events.next() => {
                 let Some(Ok(event)) = event else { break };
-                if handle_event(event, kind, &connection, &mut devices).is_err() { break; }
+                if handle_event(event, kind, &state.connection, &mut state.devices).is_err() { break; }
             }
             request = requests.recv() => {
                 let Some((input, receipt)) = request else { break };
-                // A caller that timed out must not leave queued input behind.
-                if receipt.is_closed() { continue; }
-                let result = emit(input, &connection, &devices).map_err(|error| format!("{error:#}"));
+                // A caller that timed out must not leave queued presses behind,
+                // but releases must always run so keys/buttons never stick down.
+                if receipt.is_closed() && !input.is_release() { continue; }
+                let result = emit(input, &state.connection, &state.devices)
+                    .map_err(|error| format!("{error:#}"));
+                if result.is_ok() {
+                    state.held.record(input);
+                }
                 let failed = result.is_err();
                 let _ = receipt.send(result);
                 if failed { break; }
             }
         }
     }
+    state.release_all();
 }
 
 fn handle_event(
@@ -456,5 +547,128 @@ mod tests {
         assert!(input.send(Input::Keysym(i32::from(b'x'), 1)).await.is_err());
         finish.send(()).unwrap();
         peer.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_receipt_executes_release_skips_press_and_drop_releases_held() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (recorded, received) = oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            let context = eis::Context::new(server).unwrap();
+            let mut handshake = EisHandshaker::new(&context, 1);
+            let response = loop {
+                if let Some(response) = handshake.handle_request(next(&context)).unwrap() {
+                    break response;
+                }
+                context.flush().unwrap();
+            };
+            let mut converter = EisRequestConverter::new(&context, response, 1);
+            let connection = converter.handle().clone();
+            let _seat = connection.add_seat(
+                Some("fixture"),
+                DeviceCapability::Keyboard | DeviceCapability::Text,
+            );
+            connection.flush().unwrap();
+            let mut seen: Vec<(u32, bool)> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut fd = libc::pollfd {
+                    fd: context.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let ready = unsafe { libc::poll(&mut fd, 1, rem.as_millis() as i32) };
+                if ready <= 0 {
+                    break;
+                }
+                match context.read() {
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                while let Some(pending) = context.pending_request() {
+                    match pending {
+                        PendingRequestResult::Request(req) => {
+                            converter.handle_request(req).unwrap();
+                        }
+                        _ => break,
+                    }
+                }
+                while let Some(request) = converter.next_request() {
+                    match request {
+                        EisRequest::Bind(request) => {
+                            let _device = request.seat.add_device(
+                                Some("keyboard"),
+                                eis::device::DeviceType::Virtual,
+                                DeviceCapability::Keyboard | DeviceCapability::Text,
+                                |_| {},
+                            );
+                            connection.flush().unwrap();
+                        }
+                        EisRequest::Ready(request) => {
+                            request.device.resumed();
+                            connection.flush().unwrap();
+                        }
+                        EisRequest::TextKeysym(request) => {
+                            let pressed = request.state == eis::keyboard::KeyState::Press;
+                            seen.push((request.keysym, pressed));
+                        }
+                        _ => {}
+                    }
+                }
+                connection.flush().unwrap();
+                if fd.revents & libc::POLLHUP != 0 {
+                    break;
+                }
+            }
+            let _ = recorded.send(seen);
+        });
+
+        let input = EiInput::connect(client, DeviceKind::Keyboard)
+            .await
+            .unwrap();
+        // Press 'a' normally.
+        input.send(Input::Keysym(i32::from(b'a'), 1)).await.unwrap();
+        // Enqueue a press for 'b' whose caller already dropped/timed out -> must be skipped.
+        let (closed_press_tx, closed_press_rx) = oneshot::channel();
+        drop(closed_press_rx);
+        input
+            .sender
+            .send((Input::Keysym(i32::from(b'b'), 1), closed_press_tx))
+            .await
+            .unwrap();
+        // Enqueue a release for 'a' whose caller already dropped/timed out -> MUST still execute.
+        let (closed_rel_tx, closed_rel_rx) = oneshot::channel();
+        drop(closed_rel_rx);
+        input
+            .sender
+            .send((Input::Keysym(i32::from(b'a'), 0), closed_rel_tx))
+            .await
+            .unwrap();
+        // Press 'c' and 'd' without releasing them, then drop `input` -> worker must release both on exit.
+        input.send(Input::Keysym(i32::from(b'c'), 1)).await.unwrap();
+        input.send(Input::Keysym(i32::from(b'd'), 1)).await.unwrap();
+        drop(input);
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap();
+        peer.join().unwrap();
+
+        assert_eq!(
+            seen,
+            vec![
+                (u32::from(b'a'), true),
+                (u32::from(b'a'), false),
+                (u32::from(b'c'), true),
+                (u32::from(b'd'), true),
+                (u32::from(b'd'), false),
+                (u32::from(b'c'), false),
+            ]
+        );
     }
 }

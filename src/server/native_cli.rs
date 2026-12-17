@@ -12,13 +12,21 @@ use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    fs::{DirBuilder, OpenOptions},
+    io::Write as _,
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::PathBuf,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::{Notify, Semaphore},
 };
 
 const SOCKET_ENV: &str = "COMPUTER_USE_LINUX_SOCKET";
@@ -26,6 +34,12 @@ const IDLE_ENV: &str = "COMPUTER_USE_LINUX_DAEMON_IDLE_SECS";
 const SCREENSHOT_DIR_ENV: &str = "COMPUTER_USE_LINUX_SCREENSHOT_DIR";
 const DEFAULT_IDLE_SECS: u64 = 1800;
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_CLI_CLIENTS: usize = 32;
+const MAX_SCREENSHOT_FILES: usize = 100;
+const MAX_SCREENSHOT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Tools reachable from the CLI. `run_shell` is excluded: every agent that
 /// drives this CLI already has a shell.
@@ -87,6 +101,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32> {
                 Err(error) => return Ok(usage_error(&format!("{error:#}"))),
             };
             let response = if in_process {
+                crate::diagnostics::init_session_bus_env_at_startup();
                 execute(&ComputerUseLinux::default(), tool, arguments).await
             } else {
                 request_daemon(tool, arguments).await
@@ -94,13 +109,17 @@ pub(crate) async fn run(args: &[String]) -> Result<i32> {
             Ok(emit(response))
         }
         Some("daemon") => {
-            serve(&socket_path()).await?;
+            crate::diagnostics::init_session_bus_env_at_startup();
+            serve(&socket_location()).await?;
             Ok(0)
         }
         Some("stop") => {
-            let stopped = match UnixStream::connect(socket_path()).await {
-                Ok(stream) => exchange(stream, &json!({"tool": "__stop"})).await.is_ok(),
-                Err(_) => false,
+            let loc = socket_location();
+            let stopped = match UnixStream::connect(&loc.path).await {
+                Ok(stream) if verify_peer_uid(&stream).is_ok() => {
+                    exchange(stream, &json!({"tool": "__stop"})).await.is_ok()
+                }
+                _ => false,
             };
             print_json(&json!({"ok": true, "stopped": stopped}));
             Ok(0)
@@ -143,15 +162,13 @@ fn emit(response: Result<Value>) -> i32 {
 /// and only argument names the tool's schema declares. Upstream parameter
 /// structs ignore unknown fields, which would turn a typo such as `windw_id`
 /// into an untargeted action.
-fn parse_arguments(tool: &str, raw: &str) -> Result<Value> {
+fn validate_arguments_value(tool: &str, arguments: &Value) -> Result<()> {
     if !CLI_TOOLS.contains(&tool) {
         bail!(
             "unknown tool '{tool}'. Run `tools` for the list; run_shell is not exposed, use your own shell"
         );
     }
-    let arguments: Value =
-        serde_json::from_str(raw).with_context(|| format!("arguments for {tool} are not JSON"))?;
-    let Value::Object(fields) = &arguments else {
+    let Value::Object(fields) = arguments else {
         bail!("arguments for {tool} must be a JSON object");
     };
     let known = schema_properties(tool);
@@ -171,6 +188,18 @@ fn parse_arguments(tool: &str, raw: &str) -> Result<Value> {
             }
         );
     }
+    Ok(())
+}
+
+fn parse_arguments(tool: &str, raw: &str) -> Result<Value> {
+    if !CLI_TOOLS.contains(&tool) {
+        bail!(
+            "unknown tool '{tool}'. Run `tools` for the list; run_shell is not exposed, use your own shell"
+        );
+    }
+    let arguments: Value =
+        serde_json::from_str(raw).with_context(|| format!("arguments for {tool} are not JSON"))?;
+    validate_arguments_value(tool, &arguments)?;
     Ok(arguments)
 }
 
@@ -356,35 +385,274 @@ fn screenshot_dir() -> PathBuf {
     cache.join("computer-use-linux").join("screenshots")
 }
 
+fn ensure_private_screenshot_dir(dir: &Path) -> Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot stat {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "screenshot directory {} must be a real directory, not a symlink",
+            dir.display()
+        );
+    }
+    let expected_uid = unsafe { libc::geteuid() };
+    if meta.uid() != expected_uid {
+        bail!(
+            "screenshot directory {} is owned by uid {} (expected {expected_uid})",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    if (meta.mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot set 0700 on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn prune_screenshots(dir: &Path, max_files: usize, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut kept: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "png" || e == "jpg");
+        if !is_image {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            kept.push((path, modified));
+        }
+    }
+    if kept.len() > max_files {
+        kept.sort_by(|a, b| b.1.cmp(&a.1));
+        for (path, _) in kept.into_iter().skip(max_files) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn write_image(base64_data: &str, mime: &str) -> Result<String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
         .context("image block is not valid base64")?;
     let extension = if mime == "image/jpeg" { "jpg" } else { "png" };
     let dir = screenshot_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    ensure_private_screenshot_dir(&dir)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!(
-        "{}-{:09}.{extension}",
+        "{}-{:09}-{}-{seq}.{extension}",
         stamp.as_secs(),
-        stamp.subsec_nanos()
+        stamp.subsec_nanos(),
+        std::process::id(),
     ));
-    std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    file.write_all(&bytes)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    prune_screenshots(&dir, MAX_SCREENSHOT_FILES, MAX_SCREENSHOT_AGE);
     Ok(path.display().to_string())
 }
 
-fn socket_path() -> PathBuf {
+#[derive(Debug, Clone)]
+struct SocketLocation {
+    path: PathBuf,
+    is_override: bool,
+}
+
+fn socket_location() -> SocketLocation {
     if let Some(path) = env::var_os(SOCKET_ENV) {
-        return PathBuf::from(path);
+        return SocketLocation {
+            path: PathBuf::from(path),
+            is_override: true,
+        };
     }
     let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            env::temp_dir().join(format!("computer-use-linux-{}", unsafe { libc::getuid() }))
+            env::temp_dir().join(format!("computer-use-linux-{}", unsafe { libc::geteuid() }))
         });
-    base.join("computer-use-linux").join("cli.sock")
+    SocketLocation {
+        path: base.join("computer-use-linux").join("cli.sock"),
+        is_override: false,
+    }
+}
+
+fn verify_strict_private_dir(dir: &Path, expected_uid: u32) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot stat socket directory {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "socket directory {} must be a real directory, not a symlink",
+            dir.display()
+        );
+    }
+    if meta.uid() != expected_uid {
+        bail!(
+            "socket directory {} is owned by uid {} (expected {expected_uid})",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        bail!(
+            "socket directory {} has insecure mode {mode:04o} (expected 0700)",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn create_strict_private_dir(dir: &Path, expected_uid: u32) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("cannot create socket directory {}", dir.display()));
+        }
+    }
+    verify_strict_private_dir(dir, expected_uid)
+}
+
+/// Validate or create the directory holding `socket`.
+///
+/// For override paths (`COMPUTER_USE_LINUX_SOCKET`), we never `chmod` the
+/// parent directory (which could be `$HOME`); we only verify that it exists,
+/// is a real directory owned by the current user, and is not group/world writable.
+/// For default paths, we create only our own subdirectory (`0700`) via single-level
+/// `mkdir` and verify ownership/mode with `lstat`.
+fn ensure_safe_socket_dir(socket: &Path, is_override: bool) -> Result<()> {
+    let parent = socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("socket path has no parent directory")?;
+    let uid = unsafe { libc::geteuid() };
+    if is_override {
+        let meta = std::fs::symlink_metadata(parent).with_context(|| {
+            format!(
+                "socket override parent directory {} does not exist or is unreadable",
+                parent.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            bail!(
+                "socket override parent {} must be a real directory, not a symlink",
+                parent.display()
+            );
+        }
+        if meta.uid() != uid {
+            bail!(
+                "socket override parent {} is owned by uid {} (expected {uid})",
+                parent.display(),
+                meta.uid()
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o022 != 0 {
+            bail!(
+                "socket override parent {} is group- or world-writable (mode {mode:04o})",
+                parent.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let has_runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .is_some();
+    if !has_runtime_dir {
+        let fallback_base = parent
+            .parent()
+            .context("default fallback socket directory missing parent")?;
+        create_strict_private_dir(fallback_base, uid)?;
+    } else if let Some(runtime_base) = parent.parent() {
+        let meta = std::fs::symlink_metadata(runtime_base)
+            .with_context(|| format!("cannot stat runtime directory {}", runtime_base.display()))?;
+        if !meta.file_type().is_dir() || meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+            bail!(
+                "XDG_RUNTIME_DIR {} is not a safe user-owned directory",
+                runtime_base.display()
+            );
+        }
+    }
+    create_strict_private_dir(parent, uid)
+}
+
+fn verify_peer_uid(stream: &UnixStream) -> Result<()> {
+    let cred = stream
+        .peer_cred()
+        .context("cannot read Unix socket peer credentials")?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        bail!(
+            "rejecting Unix socket peer uid {} (expected {expected_uid})",
+            cred.uid()
+        );
+    }
+    Ok(())
+}
+
+fn socket_lock_path(socket: &Path) -> PathBuf {
+    let mut os = socket.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_socket_lock(socket: &Path) -> Result<std::fs::File> {
+    let lock_path = socket_lock_path(socket);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open socket lock {}", lock_path.display()))?;
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("cannot lock {}", lock_path.display()));
+    }
 }
 
 /// One JSON line out, one JSON line back.
@@ -399,10 +667,10 @@ async fn exchange(mut stream: UnixStream, request: &Value) -> Result<Value> {
 }
 
 async fn request_daemon(tool: &str, arguments: Value) -> Result<Value> {
-    let socket = socket_path();
+    let loc = socket_location();
     let request = json!({"tool": tool, "arguments": arguments});
     for _ in 0..2 {
-        let stream = connect_or_start(&socket).await?;
+        let stream = connect_or_start(&loc).await?;
         let reply = exchange(stream, &request).await?;
         // The daemon exits instead of answering when its binary was replaced.
         if reply.get("restart") == Some(&Value::Bool(true)) {
@@ -417,18 +685,19 @@ async fn request_daemon(tool: &str, arguments: Value) -> Result<Value> {
     bail!("daemon kept restarting; run `stop` and retry")
 }
 
-async fn connect_or_start(socket: &Path) -> Result<UnixStream> {
+async fn connect_or_start(loc: &SocketLocation) -> Result<UnixStream> {
+    let socket = &loc.path;
+    ensure_safe_socket_dir(socket, loc.is_override)?;
     if let Ok(stream) = UnixStream::connect(socket).await {
+        verify_peer_uid(&stream)?;
         return Ok(stream);
     }
     let log = socket.with_file_name("daemon.log");
-    if let Some(dir) = socket.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let stderr = std::fs::OpenOptions::new()
+    let stderr = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&log)?;
     Command::new(env::current_exe()?)
         .arg("daemon")
@@ -442,6 +711,7 @@ async fn connect_or_start(socket: &Path) -> Result<UnixStream> {
     let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
         if let Ok(stream) = UnixStream::connect(socket).await {
+            verify_peer_uid(&stream)?;
             return Ok(stream);
         }
         sleep(Duration::from_millis(50)).await;
@@ -455,17 +725,27 @@ fn binary_stamp(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-async fn serve(socket: &Path) -> Result<()> {
-    if UnixStream::connect(socket).await.is_ok() {
-        return Ok(()); // another daemon already owns the session
-    }
-    if let Some(dir) = socket.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+async fn serve(loc: &SocketLocation) -> Result<()> {
+    let socket = loc.path.as_path();
+    ensure_safe_socket_dir(socket, loc.is_override)?;
+    let socket_for_lock = socket.to_path_buf();
+    let lock = tokio::task::spawn_blocking(move || acquire_socket_lock(&socket_for_lock))
+        .await
+        .context("socket lock task panicked")??;
+    if let Ok(stream) = UnixStream::connect(socket).await {
+        if verify_peer_uid(&stream).is_ok() {
+            return Ok(()); // another daemon already owns the session
+        }
     }
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)
         .with_context(|| format!("cannot listen on {}", socket.display()))?;
+    let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    let bound_id = std::fs::symlink_metadata(socket)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    drop(lock);
+
     let exe = env::current_exe()?;
     let started_from = binary_stamp(&exe);
     let idle = Duration::from_secs(
@@ -475,27 +755,103 @@ async fn serve(socket: &Path) -> Result<()> {
             .unwrap_or(DEFAULT_IDLE_SECS),
     );
     let server = ComputerUseLinux::default();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let activity = Arc::new(Notify::new());
+    let client_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLI_CLIENTS));
+    let mut idle_deadline = tokio::time::Instant::now() + idle;
+
     loop {
-        let stream = match timeout(idle, listener.accept()).await {
-            Err(_) => break,
-            Ok(accepted) => accepted?.0,
-        };
-        let stale = binary_stamp(&exe) != started_from;
-        match handle(&server, stream, stale).await {
-            Ok(true) => continue,
-            Ok(false) => break,
-            Err(error) => eprintln!("computer-use-linux daemon: {error:#}"),
+        tokio::select! {
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        eprintln!("computer-use-linux daemon: accept failed: {error}");
+                        sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                idle_deadline = tokio::time::Instant::now() + idle;
+                let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                    eprintln!("computer-use-linux daemon: too many concurrent CLI connections");
+                    drop(stream);
+                    continue;
+                };
+                let server = server.clone();
+                let stale = binary_stamp(&exe) != started_from;
+                let shutdown_tx = shutdown_tx.clone();
+                let in_flight = Arc::clone(&in_flight);
+                let activity = Arc::clone(&activity);
+                in_flight.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match handle(&server, stream, stale).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = shutdown_tx.send(true);
+                        }
+                        Err(error) => eprintln!("computer-use-linux daemon: {error:#}"),
+                    }
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    activity.notify_one();
+                });
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = activity.notified() => {
+                idle_deadline = tokio::time::Instant::now() + idle;
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                if in_flight.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                idle_deadline = tokio::time::Instant::now() + idle;
+            }
         }
     }
-    let _ = std::fs::remove_file(socket);
+
+    let socket_for_cleanup = socket.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _lock = acquire_socket_lock(&socket_for_cleanup).ok();
+        let same_socket = bound_id.is_none()
+            || std::fs::symlink_metadata(&socket_for_cleanup)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+                == bound_id;
+        if same_socket {
+            let _ = std::fs::remove_file(&socket_for_cleanup);
+        }
+    })
+    .await;
     Ok(())
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<String> {
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut buf = Vec::new();
+    timeout(read_timeout, limited.read_until(b'\n', &mut buf))
+        .await
+        .context("client request read timed out")?
+        .context("failed to read client request")?;
+    if buf.len() > max_bytes {
+        bail!("client request exceeds {max_bytes} byte limit");
+    }
+    String::from_utf8(buf).context("client request is not valid UTF-8")
 }
 
 /// Returns whether the daemon should keep serving.
 async fn handle(server: &ComputerUseLinux, stream: UnixStream, stale: bool) -> Result<bool> {
+    verify_peer_uid(&stream)?;
     let (reader, mut writer) = stream.into_split();
-    let mut line = String::new();
-    BufReader::new(reader).read_line(&mut line).await?;
+    let line = read_bounded_line(reader, MAX_REQUEST_BYTES, CLIENT_READ_TIMEOUT).await?;
     let request: Value = serde_json::from_str(&line).context("unreadable request")?;
     let tool = request
         .get("tool")
@@ -507,15 +863,21 @@ async fn handle(server: &ComputerUseLinux, stream: UnixStream, stale: bool) -> R
         (json!({"result": {"ok": true}}), false)
     } else {
         let arguments = request.get("arguments").cloned().unwrap_or(json!({}));
-        let reply = match execute(server, tool, arguments).await {
-            Ok(result) => json!({"result": result}),
+        let reply = match validate_arguments_value(tool, &arguments) {
             Err(error) => json!({"error": format!("{error:#}")}),
+            Ok(()) => match execute(server, tool, arguments).await {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": format!("{error:#}")}),
+            },
         };
         (reply, true)
     };
     let mut bytes = serde_json::to_vec(&reply)?;
     bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
+    timeout(CLIENT_WRITE_TIMEOUT, writer.write_all(&bytes))
+        .await
+        .context("client reply write timed out")?
+        .context("failed to write client reply")?;
     Ok(keep_serving)
 }
 
@@ -569,5 +931,77 @@ mod tests {
             content_result(Err(ErrorData::internal_error("no output shows it", None))).unwrap();
         assert_eq!(failed, json!({"ok": false, "error": "no output shows it"}));
         assert!(content_result(Err(ErrorData::invalid_params("bad x", None))).is_err());
+    }
+
+    #[test]
+    fn override_socket_dir_does_not_chmod_parent_and_rejects_unsafe_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "cul-safe-sock-test-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Override inside a 0755 user-owned dir (like $HOME) succeeds and MUST NOT chmod it.
+        let sock = base.join("cli.sock");
+        ensure_safe_socket_dir(&sock, true).expect("0755 user-owned parent is valid");
+        let mode_after = std::fs::symlink_metadata(&base).unwrap().mode() & 0o777;
+        assert_eq!(mode_after, 0o755, "override parent permissions must not be modified");
+
+        // World-writable parent (like /tmp) must be rejected.
+        let world_dir = base.join("world");
+        std::fs::create_dir(&world_dir).unwrap();
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_safe_socket_dir(&world_dir.join("cli.sock"), true).is_err());
+
+        // Symlinked parent must be rejected.
+        let link_dir = base.join("link");
+        std::os::unix::fs::symlink(&base, &link_dir).unwrap();
+        assert!(ensure_safe_socket_dir(&link_dir.join("cli.sock"), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_cap_and_timeout() {
+        let big = format!("{}\n", "a".repeat(128));
+        let err = read_bounded_line(big.as_bytes(), 64, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("64 byte limit"));
+
+        let (_client, server) = UnixStream::pair().unwrap();
+        let err = read_bounded_line(server, 64, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"));
+    }
+
+    #[test]
+    fn write_image_sets_0700_dir_0600_file_and_prunes_excess() {
+        let dir = std::env::temp_dir().join(format!(
+            "cul-shot-perms-test-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
+        ));
+        ensure_private_screenshot_dir(&dir).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        for i in 0..5 {
+            let path = dir.join(format!("shot-{i}.png"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"png").unwrap();
+            assert_eq!(std::fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
+        }
+        prune_screenshots(&dir, 3, Duration::from_secs(3600));
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

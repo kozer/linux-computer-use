@@ -194,6 +194,7 @@ pub(crate) fn encode_frame_jpeg(
 
 #[derive(Debug, Default)]
 struct StreamInner {
+    generation: u64,
     running: bool,
     fps: f32,
     region: Option<String>,
@@ -265,9 +266,53 @@ impl FrameStream {
                 flag.store(true, Ordering::Release);
             }
         }
-        if let Ok(mut g) = self.inner.lock() {
-            g.running = false;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
+        g.running = false;
+        g.latest = None;
+    }
+
+    fn record_frame_for_generation(
+        inner: &Mutex<StreamInner>,
+        generation: u64,
+        frame: RawPpmFrame,
+    ) -> bool {
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation {
+            return false;
         }
+        let ratio = g
+            .latest
+            .as_ref()
+            .map(|prev| prev.fingerprint.diff_ratio(&frame.fingerprint))
+            .unwrap_or(1.0);
+        g.last_change_ratio = ratio;
+        g.frames_captured += 1;
+        g.latest = Some(frame);
+        g.last_error = None;
+        true
+    }
+
+    fn record_error_for_generation(
+        inner: &Mutex<StreamInner>,
+        generation: u64,
+        error: String,
+    ) -> bool {
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation {
+            return false;
+        }
+        g.last_error = Some(error);
+        true
+    }
+
+    fn mark_stopped_for_generation(inner: &Mutex<StreamInner>, generation: u64) -> bool {
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation {
+            return false;
+        }
+        g.running = false;
+        true
     }
 
     pub(crate) fn start(
@@ -275,6 +320,7 @@ impl FrameStream {
         fps: f32,
         region: Option<String>,
         idle_timeout_secs: u64,
+        indicator: Option<Arc<crate::indicator::Indicator>>,
     ) -> WatchStatus {
         self.stop();
         let fps = fps.clamp(0.5, 8.0);
@@ -283,44 +329,52 @@ impl FrameStream {
         if let Ok(mut slot) = self.stop_flag.lock() {
             *slot = Some(Arc::clone(&stop));
         }
-        {
+        let generation = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.generation = g.generation.wrapping_add(1);
             g.running = true;
             g.fps = fps;
             g.region = region.clone();
             g.last_accessed = Some(Instant::now());
+            g.latest = None;
             g.last_error = None;
-        }
+            g.generation
+        };
         let inner = Arc::clone(&self.inner);
         let interval = Duration::from_secs_f32(1.0 / fps);
         tokio::spawn(async move {
             while !stop.load(Ordering::Acquire) {
                 let tick_start = Instant::now();
-                let timed_out = inner
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.last_accessed)
-                    .is_some_and(|t| t.elapsed() >= idle);
-                if timed_out {
+                let (still_current, timed_out) = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        g.generation == generation,
+                        g.last_accessed.is_some_and(|t| t.elapsed() >= idle),
+                    )
+                };
+                if !still_current || timed_out {
                     break;
                 }
-                match capture_ppm_grim(region.as_deref()).await {
+                let capture = {
+                    let _hold = match indicator.as_deref() {
+                        Some(ind) => ind.hold_for_capture().await.ok(),
+                        None => None,
+                    };
+                    capture_ppm_grim(region.as_deref()).await
+                };
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match capture {
                     Ok(frame) => {
-                        if let Ok(mut g) = inner.lock() {
-                            let ratio = g
-                                .latest
-                                .as_ref()
-                                .map(|prev| prev.fingerprint.diff_ratio(&frame.fingerprint))
-                                .unwrap_or(1.0);
-                            g.last_change_ratio = ratio;
-                            g.frames_captured += 1;
-                            g.latest = Some(frame);
-                            g.last_error = None;
+                        if !Self::record_frame_for_generation(&inner, generation, frame) {
+                            break;
                         }
                     }
                     Err(err) => {
-                        if let Ok(mut g) = inner.lock() {
-                            g.last_error = Some(format!("{err:#}"));
+                        if !Self::record_error_for_generation(&inner, generation, format!("{err:#}"))
+                        {
+                            break;
                         }
                     }
                 }
@@ -329,9 +383,7 @@ impl FrameStream {
                     sleep(wait).await;
                 }
             }
-            if let Ok(mut g) = inner.lock() {
-                g.running = false;
-            }
+            Self::mark_stopped_for_generation(&inner, generation);
         });
         self.status()
     }
@@ -438,18 +490,62 @@ pub(crate) struct WaitOutcome {
     pub final_frame: RawPpmFrame,
 }
 
-pub(crate) async fn run_wait_for_change(params: &WaitForChangeParams) -> Result<WaitOutcome> {
+pub(crate) async fn run_wait_for_change(
+    params: &WaitForChangeParams,
+    indicator: Option<&crate::indicator::Indicator>,
+) -> Result<WaitOutcome> {
+    let region = params.region.clone();
+    run_wait_for_change_with(params, move || {
+        let region = region.clone();
+        async move {
+            let _hold = match indicator {
+                Some(ind) => ind.hold_for_capture().await.ok(),
+                None => None,
+            };
+            capture_ppm_grim(region.as_deref()).await
+        }
+    })
+    .await
+}
+
+async fn run_wait_for_change_with<F, Fut>(
+    params: &WaitForChangeParams,
+    mut capture: F,
+) -> Result<WaitOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<RawPpmFrame>>,
+{
+    const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+    const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
     let mode = params.mode.unwrap_or(WaitMode::Change);
     let fps = params.fps.unwrap_or(4.0).clamp(0.5, 8.0);
     let threshold = params.threshold.unwrap_or(0.015).clamp(0.001, 1.0);
     let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(10_000).clamp(200, 60_000));
     let settle_window = Duration::from_millis(params.settle_ms.unwrap_or(500).clamp(100, 15_000));
     let interval = Duration::from_secs_f32(1.0 / fps);
-    let region = params.region.as_deref();
 
     let guard = crate::human_interrupt::HumanInterruptGuard::start(false);
     let started = Instant::now();
-    let baseline = capture_ppm_grim(region).await?;
+    let mut backoff = INITIAL_RETRY_BACKOFF;
+    let baseline = loop {
+        match capture().await {
+            Ok(frame) => break frame,
+            Err(err) => {
+                if guard.interrupted().is_some() {
+                    return Err(err.context("wait_for_change interrupted before baseline capture"));
+                }
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(err.context("wait_for_change failed to capture a baseline frame before deadline"));
+                }
+                sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+            }
+        }
+    };
+    backoff = INITIAL_RETRY_BACKOFF;
     let mut prev_fp = baseline.fingerprint.clone();
     let mut latest = baseline;
     let mut quiet_since = Instant::now();
@@ -469,7 +565,21 @@ pub(crate) async fn run_wait_for_change(params: &WaitForChangeParams) -> Result<
             });
         }
         let tick = Instant::now();
-        let frame = capture_ppm_grim(region).await?;
+        let frame = match capture().await {
+            Ok(frame) => {
+                backoff = INITIAL_RETRY_BACKOFF;
+                frame
+            }
+            Err(_) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
         frames_checked += 1;
         let ratio = match mode {
             WaitMode::Change => latest.fingerprint.diff_ratio(&frame.fingerprint),
@@ -510,7 +620,11 @@ pub(crate) async fn run_wait_for_change(params: &WaitForChangeParams) -> Result<
         }
         let wait = interval.saturating_sub(tick.elapsed());
         if !wait.is_zero() {
-            sleep(wait).await;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep(wait.min(remaining)).await;
         }
     }
 
@@ -570,5 +684,97 @@ mod tests {
         let (jpg, w, h) = encode_frame_jpeg(320, 180, &rgb, 160, 80).expect("jpeg");
         assert_eq!((w, h), (160, 90));
         assert_eq!(&jpg[0..2], &[0xFF, 0xD8]);
+    }
+
+    fn dummy_frame(fill: u8) -> RawPpmFrame {
+        let rgb = vec![fill; 64 * 36 * 3];
+        let fingerprint = FrameFingerprint::from_rgb(64, 36, &rgb);
+        RawPpmFrame {
+            width: 64,
+            height: 36,
+            rgb,
+            captured_at: Instant::now(),
+            fingerprint,
+        }
+    }
+
+    #[test]
+    fn generation_guard_blocks_stale_writes_and_stop_clears_latest() {
+        let stream = FrameStream::default();
+        let gen1 = {
+            let mut g = stream.inner.lock().unwrap();
+            g.generation = g.generation.wrapping_add(1);
+            g.running = true;
+            g.region = Some("0,0 100x100".to_string());
+            g.generation
+        };
+        assert!(FrameStream::record_frame_for_generation(
+            &stream.inner,
+            gen1,
+            dummy_frame(10)
+        ));
+        assert!(stream.status().width.is_some());
+
+        // Stop must bump generation, clear latest, and mark not running.
+        stream.stop();
+        let st = stream.status();
+        assert!(!st.running);
+        assert!(st.width.is_none());
+
+        // Start a new generation for a different region.
+        let gen2 = {
+            let mut g = stream.inner.lock().unwrap();
+            g.generation = g.generation.wrapping_add(1);
+            g.running = true;
+            g.region = Some("200,200 100x100".to_string());
+            g.generation
+        };
+        assert_ne!(gen1, gen2);
+
+        // A stale task from gen1 must NOT write a frame or clear `running` for gen2.
+        assert!(!FrameStream::record_frame_for_generation(
+            &stream.inner,
+            gen1,
+            dummy_frame(200)
+        ));
+        assert!(!FrameStream::mark_stopped_for_generation(
+            &stream.inner,
+            gen1
+        ));
+        let st2 = stream.status();
+        assert!(st2.running);
+        assert!(st2.width.is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_for_change_retries_transient_capture_errors() {
+        let params = WaitForChangeParams {
+            mode: Some(WaitMode::Change),
+            region: None,
+            fps: Some(8.0),
+            threshold: Some(0.1),
+            timeout_ms: Some(2_000),
+            settle_ms: None,
+            include_image: Some(false),
+            max_width: None,
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let outcome = run_wait_for_change_with(&params, move || {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 | 1 => bail!("transient baseline failure"),
+                    2 => Ok(dummy_frame(0)),
+                    3 => bail!("transient loop failure"),
+                    _ => Ok(dummy_frame(255)),
+                }
+            }
+        })
+        .await
+        .expect("transient errors should be retried");
+        assert!(outcome.triggered);
+        assert!(outcome.changed_ratio >= 0.9);
+        assert_eq!(outcome.frames_checked, 2);
     }
 }

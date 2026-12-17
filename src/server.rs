@@ -781,13 +781,16 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<SelectTextParams>,
     ) -> Json<ActionOutput> {
-        let _guard = self.input_operation_lock.lock().await;
-        let result = match self.resolve_object_ref(
-            params.element_index,
-            params.element_identifier.as_deref(),
-            &params.selector(),
-            ElementResolvePurpose::SelectText,
-        ) {
+        let object_ref = {
+            let _guard = self.input_operation_lock.lock().await;
+            self.resolve_object_ref(
+                params.element_index,
+                params.element_identifier.as_deref(),
+                &params.selector(),
+                ElementResolvePurpose::SelectText,
+            )
+        };
+        let result = match object_ref {
             Ok(object_ref) => {
                 select_element_text(&object_ref, params.start_offset, params.end_offset)
                     .await
@@ -958,6 +961,7 @@ impl ComputerUseLinux {
                     params.fps.unwrap_or(2.0),
                     params.region,
                     params.idle_timeout_secs.unwrap_or_else(default_idle_secs),
+                    Some(Arc::clone(&self.indicator)),
                 );
                 CallToolResult::structured(serde_json::to_value(st).unwrap_or_default())
             }
@@ -1046,7 +1050,7 @@ impl ComputerUseLinux {
     ) -> CallToolResult {
         let include_image = params.include_image.unwrap_or(true);
         let max_width = params.max_width.unwrap_or(1920);
-        match crate::frame_stream::run_wait_for_change(&params).await {
+        match crate::frame_stream::run_wait_for_change(&params, Some(&self.indicator)).await {
             Ok(outcome) => {
                 let orig_w = outcome.final_frame.width;
                 let orig_h = outcome.final_frame.height;
@@ -2967,13 +2971,16 @@ impl ComputerUseLinux {
                 }
                 Err(error) => {
                     self.clear_portal_pointer_session(&session);
-                    return Json(with_notes(
-                        portal_action_error("click", error, received),
-                        portal_off_screen_note.clone(),
-                    ));
+                    if !crate::remote_desktop::is_portal_session_gone_error(&error) {
+                        return Json(with_notes(
+                            portal_action_error("click", error, received),
+                            portal_off_screen_note.clone(),
+                        ));
+                    }
                 }
             }
-        } else if self.should_prefer_portal_pointer_backend().await {
+        }
+        if self.should_prefer_portal_pointer_backend().await {
             match self.ensure_portal_pointer_session().await {
                 Ok(Some(session)) => {
                     if let Some(target) = window_target.as_ref() {
@@ -3734,6 +3741,7 @@ impl ComputerUseLinux {
                 ));
             }
         }
+        let mut input_guard = input_guard;
         let mut portal_start_failure = None;
         if let Some(session) = self.cached_portal_pointer_session() {
             let portal_off_screen_note = self.portal_off_screen_note(target_point).await;
@@ -3751,15 +3759,14 @@ impl ComputerUseLinux {
                 ));
             };
             let session_for_input = session.clone();
-            let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-                portal_scroll(&session_for_input, portal_target_point, direction, units)
-                    .await
-                    .map_err(|error| format!("{error:#}"))
-            })
-            .await;
-            let _input_guard = input_guard;
+            let (returned_guard, result) =
+                run_cancellation_safe_guarded(input_guard, async move {
+                    portal_scroll(&session_for_input, portal_target_point, direction, units).await
+                })
+                .await;
             match result {
-                Ok(()) => {
+                Ok(Ok(())) => {
+                    let _input_guard = returned_guard;
                     return Json(with_notes(
                         ActionOutput {
                             ok: true,
@@ -3771,6 +3778,25 @@ impl ComputerUseLinux {
                         portal_off_screen_note.clone(),
                     ));
                 }
+                Ok(Err(error)) => {
+                    self.clear_portal_pointer_session(&session);
+                    if crate::remote_desktop::is_portal_session_gone_error(&error) {
+                        if let Some(guard) = returned_guard {
+                            input_guard = guard;
+                        } else {
+                            return Json(with_notes(
+                                portal_action_error("scroll", error, received),
+                                portal_off_screen_note.clone(),
+                            ));
+                        }
+                    } else {
+                        let _input_guard = returned_guard;
+                        return Json(with_notes(
+                            portal_action_error("scroll", error, received),
+                            portal_off_screen_note.clone(),
+                        ));
+                    }
+                }
                 Err(error) => {
                     self.clear_portal_pointer_session(&session);
                     return Json(with_notes(
@@ -3779,7 +3805,8 @@ impl ComputerUseLinux {
                     ));
                 }
             }
-        } else if self.should_prefer_portal_pointer_backend().await {
+        }
+        if self.should_prefer_portal_pointer_backend().await {
             match self.ensure_portal_pointer_session().await {
                 Ok(Some(session)) => {
                     if let Some(target) = window_target.as_ref() {
@@ -4141,13 +4168,16 @@ impl ComputerUseLinux {
                 }
                 Err(error) => {
                     self.clear_portal_pointer_session(&session);
-                    return Json(with_notes(
-                        portal_action_error("drag", error, received),
-                        portal_notes,
-                    ));
+                    if !crate::remote_desktop::is_portal_session_gone_error(&error) {
+                        return Json(with_notes(
+                            portal_action_error("drag", error, received),
+                            portal_notes,
+                        ));
+                    }
                 }
             }
-        } else if self.should_prefer_portal_pointer_backend().await {
+        }
+        if self.should_prefer_portal_pointer_backend().await {
             let _ = self.capture_space_rect().await;
             match self.ensure_portal_pointer_session().await {
                 Ok(Some(session)) => {
@@ -4503,84 +4533,92 @@ impl ComputerUseLinux {
                     ))
                 }
             };
-            match self.ensure_portal_keyboard_session().await {
-                Ok(Some(session)) => {
-                    let focus = match self.focus_target_for_input(&portal_target).await {
-                        Ok(focus) => focus,
-                        Err(message) => {
-                            return Json(action_result("press_key", Err(message), received))
-                        }
-                    };
-                    // KDE keeps physical keycodes: its keysym path is untested
-                    // here, and #191 was reported against mutter.
-                    let (modifiers, key) = portal_key_chord(&params.key)
-                        .filter(|_| !self.is_kde_wayland_session())
-                        .unwrap_or_else(|| {
-                            let modifiers = chord_modifiers
-                                .iter()
-                                .map(|m| PortalKey::Keycode(i32::from(*m)))
-                                .collect();
-                            (modifiers, PortalKey::Keycode(i32::from(chord_key)))
-                        });
-                    // The release cleanup holds a clone, so a cancelled chord
-                    // keeps the lock until its keys are up; this one keeps it
-                    // through the landing notes.
-                    match press_key_chord(&session, &modifiers, key, input_guard.clone()).await {
-                        Ok(()) => {
-                            let notes = self.input_landing_notes(focus.as_ref(), false).await;
-                            return Json(with_notes(
-                                successful_action_with_focus(
-                                    "press_key",
-                                    "Action sent through the remote desktop portal.",
-                                    received,
-                                    focus,
-                                ),
-                                notes,
-                            ));
-                        }
-                        Err(error) => {
-                            self.clear_portal_keyboard_session(&session);
-                            return Json(action_result_with_focus(
-                                "press_key",
-                                Err(format!("{error:#}")),
-                                received,
-                                focus,
-                            ));
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    // A portal that answers CreateSession with code 2 serves no
-                    // RemoteDesktop session (as on niri) and reads as absent; a
-                    // cancellation, or a failure after a consent dialog, is final.
-                    let refusal = error.downcast_ref::<PortalRefusal>().copied();
-                    let pinned = env_flag_enabled("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD");
-                    if wtype_replays_failed_portal_chord(
-                        refusal,
-                        pinned,
-                        self.should_prefer_wtype_keyboard(),
-                    ) {
-                        // The target is verified again, as the portal path does
-                        // after consent, so the chord lands on the same window.
+            for attempt in 0..2 {
+                match self.ensure_portal_keyboard_session().await {
+                    Ok(Some(session)) => {
                         let focus = match self.focus_target_for_input(&portal_target).await {
                             Ok(focus) => focus,
                             Err(message) => {
                                 return Json(action_result("press_key", Err(message), received))
                             }
                         };
-                        let failure = format!("{error:#}");
-                        return self
-                            .press_key_through_wtype(
-                                &params.key,
-                                input_guard,
-                                received,
-                                focus,
-                                Some(failure),
-                            )
-                            .await;
+                        // KDE keeps physical keycodes: its keysym path is untested
+                        // here, and #191 was reported against mutter.
+                        let (modifiers, key) = portal_key_chord(&params.key)
+                            .filter(|_| !self.is_kde_wayland_session())
+                            .unwrap_or_else(|| {
+                                let modifiers = chord_modifiers
+                                    .iter()
+                                    .map(|m| PortalKey::Keycode(i32::from(*m)))
+                                    .collect();
+                                (modifiers, PortalKey::Keycode(i32::from(chord_key)))
+                            });
+                        // The release cleanup holds a clone, so a cancelled chord
+                        // keeps the lock until its keys are up; this one keeps it
+                        // through the landing notes.
+                        match press_key_chord(&session, &modifiers, key, input_guard.clone()).await
+                        {
+                            Ok(()) => {
+                                let notes = self.input_landing_notes(focus.as_ref(), false).await;
+                                return Json(with_notes(
+                                    successful_action_with_focus(
+                                        "press_key",
+                                        "Action sent through the remote desktop portal.",
+                                        received,
+                                        focus,
+                                    ),
+                                    notes,
+                                ));
+                            }
+                            Err(error) => {
+                                self.clear_portal_keyboard_session(&session);
+                                if attempt == 0
+                                    && crate::remote_desktop::is_portal_session_gone_error(&error)
+                                {
+                                    continue;
+                                }
+                                return Json(action_result_with_focus(
+                                    "press_key",
+                                    Err(format!("{error:#}")),
+                                    received,
+                                    focus,
+                                ));
+                            }
+                        }
                     }
-                    return Json(portal_start_error("press_key", error, received));
+                    Ok(None) => break,
+                    Err(error) => {
+                        // A portal that answers CreateSession with code 2 serves no
+                        // RemoteDesktop session (as on niri) and reads as absent; a
+                        // cancellation, or a failure after a consent dialog, is final.
+                        let refusal = error.downcast_ref::<PortalRefusal>().copied();
+                        let pinned = env_flag_enabled("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD");
+                        if wtype_replays_failed_portal_chord(
+                            refusal,
+                            pinned,
+                            self.should_prefer_wtype_keyboard(),
+                        ) {
+                            // The target is verified again, as the portal path does
+                            // after consent, so the chord lands on the same window.
+                            let focus = match self.focus_target_for_input(&portal_target).await {
+                                Ok(focus) => focus,
+                                Err(message) => {
+                                    return Json(action_result("press_key", Err(message), received))
+                                }
+                            };
+                            let failure = format!("{error:#}");
+                            return self
+                                .press_key_through_wtype(
+                                    &params.key,
+                                    input_guard,
+                                    received,
+                                    focus,
+                                    Some(failure),
+                                )
+                                .await;
+                        }
+                        return Json(portal_start_error("press_key", error, received));
+                    }
                 }
             }
         }
@@ -5201,20 +5239,29 @@ impl ComputerUseLinux {
                         return Err(message);
                     }
                 }
-                let session = self
-                    .ensure_portal_keyboard_session()
-                    .await
-                    .map_err(|error| format!("Portal text input could not start: {error:#}"))?
-                    .ok_or_else(|| {
-                        "Portal keyboard input is unavailable; no text was sent.".to_string()
-                    })?;
-                focus = self.focus_target_for_input(&portal_target).await?;
-                type_text_with_keysyms(&session, &keysyms, input_guard.clone())
-                    .await
-                    .map_err(|error| {
-                        self.clear_portal_keyboard_session(&session);
-                        format!("{error:#}")
-                    })
+                for attempt in 0..2 {
+                    let session = self
+                        .ensure_portal_keyboard_session()
+                        .await
+                        .map_err(|error| format!("Portal text input could not start: {error:#}"))?
+                        .ok_or_else(|| {
+                            "Portal keyboard input is unavailable; no text was sent.".to_string()
+                        })?;
+                    focus = self.focus_target_for_input(&portal_target).await?;
+                    match type_text_with_keysyms(&session, &keysyms, input_guard.clone()).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            self.clear_portal_keyboard_session(&session);
+                            if attempt == 0
+                                && crate::remote_desktop::is_portal_session_gone_error(&error)
+                            {
+                                continue;
+                            }
+                            return Err(format!("{error:#}"));
+                        }
+                    }
+                }
+                Ok(())
             }
             .await;
             if let Some((portal_target, missing, refusal)) = layout_refusal {
@@ -8333,6 +8380,20 @@ impl ComputerUseLinux {
         if let Ok(mut cached) = self.portal_pointer_session.lock() {
             *cached = Some(session.clone());
         }
+        let (weak_valid, mut closed_rx) = session.closed_watch();
+        let cache = Arc::clone(&self.portal_pointer_session);
+        tokio::spawn(async move {
+            if closed_rx.wait_for(|closed| *closed).await.is_ok() {
+                if let Ok(mut cached) = cache.lock() {
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| current.same_valid_weak(&weak_valid))
+                    {
+                        *cached = None;
+                    }
+                }
+            }
+        });
         Ok(Some(session))
     }
 
@@ -8381,6 +8442,20 @@ impl ComputerUseLinux {
         if let Ok(mut cached) = self.portal_keyboard_session.lock() {
             *cached = Some(session.clone());
         }
+        let (weak_valid, mut closed_rx) = session.closed_watch();
+        let cache = Arc::clone(&self.portal_keyboard_session);
+        tokio::spawn(async move {
+            if closed_rx.wait_for(|closed| *closed).await.is_ok() {
+                if let Ok(mut cached) = cache.lock() {
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| current.same_valid_weak(&weak_valid))
+                    {
+                        *cached = None;
+                    }
+                }
+            }
+        });
         Ok(Some(session))
     }
 

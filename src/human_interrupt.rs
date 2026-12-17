@@ -26,6 +26,7 @@ use std::{
 pub(crate) const YIELD_ENV: &str = "COMPUTER_USE_LINUX_YIELD_ON_HUMAN_INPUT";
 const ESC_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(500);
 const MOUSE_YIELD_THRESHOLD: i32 = 24;
+const MOUSE_TRAVEL_DECAY_WINDOW: Duration = Duration::from_millis(250);
 const POLL_INTERVAL_MS: i32 = 15;
 const KEY_ESC: u16 = KeyCode::KEY_ESC.0;
 const EV_KEY: u16 = EventType::KEY.0;
@@ -76,6 +77,7 @@ pub(crate) struct InterruptDetector {
     yield_on_human_input: bool,
     last_esc: Option<Instant>,
     mouse_travel: i32,
+    last_mouse_move: Option<Instant>,
 }
 
 impl InterruptDetector {
@@ -84,6 +86,7 @@ impl InterruptDetector {
             yield_on_human_input,
             last_esc: None,
             mouse_travel: 0,
+            last_mouse_move: None,
         }
     }
 
@@ -107,6 +110,13 @@ impl InterruptDetector {
                 return Some(InterruptReason::HumanKeyboard);
             }
         } else if self.yield_on_human_input && kind == EV_REL && (code == REL_X || code == REL_Y) {
+            if self
+                .last_mouse_move
+                .is_some_and(|prev| now.saturating_duration_since(prev) >= MOUSE_TRAVEL_DECAY_WINDOW)
+            {
+                self.mouse_travel = 0;
+            }
+            self.last_mouse_move = Some(now);
             self.mouse_travel = self.mouse_travel.saturating_add(value.saturating_abs());
             if self.mouse_travel >= MOUSE_YIELD_THRESHOLD {
                 return Some(InterruptReason::HumanMouse);
@@ -202,7 +212,7 @@ fn watch_loop(
         })
         .collect();
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !devices.is_empty() {
         for pfd in &mut pollfds {
             pfd.revents = 0;
         }
@@ -214,28 +224,49 @@ fn watch_loop(
                 POLL_INTERVAL_MS,
             )
         };
-        if ready <= 0 {
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
             continue;
         }
         let now = Instant::now();
+        let mut faulted = Vec::new();
         for (i, device) in devices.iter_mut().enumerate() {
-            if pollfds[i].revents & libc::POLLIN == 0 {
-                continue;
-            }
-            match device.fetch_events() {
-                Ok(events) => {
-                    for ev in events {
-                        if let Some(hit) =
-                            detector.feed(ev.event_type().0, ev.code(), ev.value(), now)
-                        {
-                            reason.store(hit as u8, Ordering::Release);
-                            return;
+            let revents = pollfds[i].revents;
+            let mut drop_device = revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+            if revents & libc::POLLIN != 0 {
+                match device.fetch_events() {
+                    Ok(events) => {
+                        for ev in events {
+                            if let Some(hit) =
+                                detector.feed(ev.event_type().0, ev.code(), ev.value(), now)
+                            {
+                                reason.store(hit as u8, Ordering::Release);
+                                return;
+                            }
                         }
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        drop_device = true;
+                    }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => {}
             }
+            if drop_device {
+                faulted.push(i);
+            }
+        }
+        for idx in faulted.into_iter().rev() {
+            let dev = devices.swap_remove(idx);
+            pollfds.swap_remove(idx);
+            eprintln!(
+                "computer-use-linux: dropping disconnected human-interrupt input device {:?}",
+                dev.name().unwrap_or("unknown")
+            );
         }
     }
 }
@@ -284,6 +315,22 @@ mod tests {
         assert_eq!(
             det2.feed(EV_KEY, KeyCode::KEY_A.0, 1, t0),
             Some(InterruptReason::HumanKeyboard)
+        );
+    }
+
+    #[test]
+    fn mouse_travel_decays_after_idle_window_preventing_jitter_yield() {
+        let mut det = InterruptDetector::new(true);
+        let mut t = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(det.feed(EV_REL, REL_X, 5, t), None);
+            t += Duration::from_millis(300);
+        }
+        // Continuous movement within the decay window still triggers immediately.
+        assert_eq!(det.feed(EV_REL, REL_X, 15, t), None);
+        assert_eq!(
+            det.feed(EV_REL, REL_Y, -10, t + Duration::from_millis(20)),
+            Some(InterruptReason::HumanMouse)
         );
     }
 }

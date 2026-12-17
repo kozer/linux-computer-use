@@ -9,9 +9,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{Cursor, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -695,7 +695,8 @@ async fn capture_with_gnome_shell() -> Result<RawScreenshotCapture> {
     )
     .await
     .context("failed to create GNOME Shell screenshot proxy")?;
-    let path = temp_png_path("gnome-shell");
+    let _temp_dir = PrivateScreenshotTempDir::create("gnome-shell")?;
+    let path = _temp_dir.png_path("gnome-shell");
     let filename = path
         .to_str()
         .context("temporary screenshot path is not valid UTF-8")?;
@@ -827,7 +828,8 @@ const DMS_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// capture protocol without a portal. The cursor is drawn so a caller can
 /// see where its last pointer action landed.
 async fn capture_with_dms() -> Result<RawScreenshotCapture> {
-    let path = temp_png_path("dms");
+    let _temp_dir = PrivateScreenshotTempDir::create("dms")?;
+    let path = _temp_dir.png_path("dms");
     let directory = path
         .parent()
         .and_then(Path::to_str)
@@ -887,7 +889,8 @@ async fn capture_with_dms() -> Result<RawScreenshotCapture> {
 const GNOME_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn capture_with_gnome_screenshot() -> Result<RawScreenshotCapture> {
-    let path = temp_png_path("gnome-screenshot");
+    let _temp_dir = PrivateScreenshotTempDir::create("gnome-screenshot")?;
+    let path = _temp_dir.png_path("gnome-screenshot");
     let filename = path
         .to_str()
         .context("temporary screenshot path is not valid UTF-8")?;
@@ -1256,11 +1259,64 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn temp_png_path(source: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "computer-use-linux-{source}-{}.png",
-        unique_suffix()
-    ))
+struct PrivateScreenshotTempDir {
+    path: PathBuf,
+}
+
+impl PrivateScreenshotTempDir {
+    fn create(source: &str) -> Result<Self> {
+        let base = private_screenshot_temp_base();
+        for _ in 0..16 {
+            let nonce = getrandom::u64().unwrap_or_else(|_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+            });
+            let candidate = base.join(format!(
+                "computer-use-linux-{source}-{}-{nonce:016x}",
+                std::process::id()
+            ));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to create private screenshot temp directory {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+        bail!("could not allocate a unique private screenshot temp directory")
+    }
+
+    fn png_path(&self, source: &str) -> PathBuf {
+        self.path.join(format!("{source}.png"))
+    }
+}
+
+impl Drop for PrivateScreenshotTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn private_screenshot_temp_base() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if let Ok(meta) = fs::symlink_metadata(&runtime) {
+            if meta.file_type().is_dir() && meta.uid() == uid {
+                return runtime;
+            }
+        }
+    }
+    std::env::temp_dir()
 }
 
 fn request_token() -> String {
@@ -1974,5 +2030,16 @@ mod tests {
         assert!(!requested.exists());
         assert!(returned.exists());
         let _ = fs::remove_file(returned);
+    }
+
+    #[test]
+    fn private_screenshot_temp_dir_is_0700_and_cleaned_on_drop() {
+        let dir = PrivateScreenshotTempDir::create("unit").unwrap();
+        let path = dir.path.clone();
+        let mode = fs::symlink_metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(dir.png_path("unit"), path.join("unit.png"));
+        drop(dir);
+        assert!(!path.exists());
     }
 }

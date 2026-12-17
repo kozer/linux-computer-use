@@ -131,6 +131,10 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const SNAPSHOT_HARD_GRACE: Duration = Duration::from_secs(2);
 const MAX_ACTIONS_PER_OBJECT: i32 = 64;
 const ACTION_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
+const LIST_APPS_TIMEOUT: Duration = Duration::from_secs(10);
+const LIST_APPS_CONCURRENCY: usize = 8;
 const MAX_DISCOVERY_ROOTS: usize = 256;
 const ROOT_MATCH_CHILD_LIMIT: usize = 8;
 const MAX_DISCOVERY_CHILD_READS: usize = MAX_DISCOVERY_ROOTS * ROOT_MATCH_CHILD_LIMIT;
@@ -305,13 +309,48 @@ async fn child_at_index(proxy: &AccessibleProxy<'_>, index: i32) -> zbus::Result
 pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSummary>> {
     let conn = connect().await?;
     let mut remaining_child_reads = limit;
-    let roots = registry_children(&conn, limit, &mut remaining_child_reads).await?;
-    let dbus = DBusProxy::new(conn.connection()).await.ok();
+    let roots = timeout(
+        ACTION_QUERY_TIMEOUT,
+        registry_children(&conn, limit, &mut remaining_child_reads),
+    )
+    .await
+    .context("reading AT-SPI registry children exceeded its 5-second deadline")??;
+    let dbus = timeout(ACTION_QUERY_TIMEOUT, DBusProxy::new(conn.connection()))
+        .await
+        .ok()
+        .and_then(Result::ok);
     let mut apps = Vec::new();
+    let deadline = Instant::now() + LIST_APPS_TIMEOUT;
 
-    for object_ref in roots.into_iter().take(limit) {
-        if let Ok(proxy) = open_accessible(&conn, &object_ref).await {
-            apps.push(read_app_summary(&proxy, &object_ref, dbus.as_ref()).await);
+    let mut pending = stream::iter(roots.into_iter().take(limit))
+        .map(|object_ref| {
+            let conn = &conn;
+            let dbus = dbus.as_ref();
+            async move {
+                match timeout(APP_SUMMARY_TIMEOUT, async {
+                    let proxy = open_accessible(conn, &object_ref).await.ok()?;
+                    read_app_summary(&proxy, &object_ref, dbus).await
+                })
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(_) => {
+                        eprintln!(
+                            "computer-use-linux: skipping unresponsive AT-SPI app {}",
+                            object_ref_id(&object_ref)
+                        );
+                        None
+                    }
+                }
+            }
+        })
+        .buffer_unordered(LIST_APPS_CONCURRENCY);
+
+    while let Ok(next) = timeout_at(deadline, pending.next()).await {
+        match next {
+            Some(Some(summary)) => apps.push(summary),
+            Some(None) => {}
+            None => break,
         }
     }
 
@@ -931,75 +970,87 @@ async fn perform_action_inner(
 /// tabs and list or tree items often expose no click action; selecting them
 /// this way needs no pointer coordinates. Verifies the Selected state.
 pub(crate) async fn select_in_parent(object_ref_id: &str) -> Result<()> {
-    let conn = connect().await?;
     let object_ref = object_ref_from_id(object_ref_id)?;
-    let proxy = open_accessible(&conn, &object_ref).await?;
-    let index = proxy.get_index_in_parent().await?;
-    if index < 0 {
-        return Err(anyhow!("element reports no index in its parent"));
-    }
-    let parent_ref = proxy.parent().await?;
-    let parent = open_accessible(&conn, &parent_ref).await?;
-    let selection = parent
-        .proxies()
-        .await?
-        .selection()
-        .await
-        .context("parent has no AT-SPI Selection interface")?;
-    if !selection.select_child(index).await? {
-        return Err(anyhow!("AT-SPI Selection rejected the element"));
-    }
-    for _ in 0..10 {
-        if proxy.get_state().await?.contains(atspi::State::Selected) {
-            return Ok(());
+    timeout(ACTION_QUERY_TIMEOUT, async {
+        let conn = connect().await?;
+        let proxy = open_accessible(&conn, &object_ref).await?;
+        let index = proxy.get_index_in_parent().await?;
+        if index < 0 {
+            return Err(anyhow!("element reports no index in its parent"));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(anyhow!("selection verification failed"))
+        let parent_ref = proxy.parent().await?;
+        let parent = open_accessible(&conn, &parent_ref).await?;
+        let selection = parent
+            .proxies()
+            .await?
+            .selection()
+            .await
+            .context("parent has no AT-SPI Selection interface")?;
+        if !selection.select_child(index).await? {
+            return Err(anyhow!("AT-SPI Selection rejected the element"));
+        }
+        for _ in 0..10 {
+            if proxy.get_state().await?.contains(atspi::State::Selected) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(anyhow!("selection verification failed"))
+    })
+    .await
+    .context("AT-SPI selection exceeded its 5-second deadline")?
 }
 
 pub(crate) async fn select_element_text(object_ref_id: &str, start: i32, end: i32) -> Result<()> {
-    let conn = connect().await?;
     let object_ref = object_ref_from_id(object_ref_id)?;
-    let proxy = open_accessible(&conn, &object_ref).await?;
-    let proxies = proxy.proxies().await?;
-    let text = proxies
-        .text()
-        .await
-        .context("element has no AT-SPI Text interface")?;
-    let count = text.character_count().await?;
-    if start < 0 || end < start || end > count {
-        return Err(anyhow!(
-            "selection must satisfy 0 <= start <= end <= {count}; offsets count Unicode characters"
-        ));
-    }
-    // atspi-proxies 0.13 generates GetNselections (wrong capitalization).
-    let selections: i32 = text.inner().call("GetNSelections", &()).await?;
-    let ok = if selections > 0 {
-        text.set_selection(0, start, end).await?
-    } else {
-        text.add_selection(start, end).await?
-    };
-    if !ok {
-        return Err(anyhow!("AT-SPI Text rejected selection"));
-    }
-    for _ in 0..10 {
-        if text.get_selection(0).await? == (start, end) {
-            return Ok(());
+    timeout(ACTION_QUERY_TIMEOUT, async {
+        let conn = connect().await?;
+        let proxy = open_accessible(&conn, &object_ref).await?;
+        let proxies = proxy.proxies().await?;
+        let text = proxies
+            .text()
+            .await
+            .context("element has no AT-SPI Text interface")?;
+        let count = text.character_count().await?;
+        if start < 0 || end < start || end > count {
+            return Err(anyhow!(
+                "selection must satisfy 0 <= start <= end <= {count}; offsets count Unicode characters"
+            ));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(anyhow!("selection verification failed"))
+        // atspi-proxies 0.13 generates GetNselections (wrong capitalization).
+        let selections: i32 = text.inner().call("GetNSelections", &()).await?;
+        let ok = if selections > 0 {
+            text.set_selection(0, start, end).await?
+        } else {
+            text.add_selection(start, end).await?
+        };
+        if !ok {
+            return Err(anyhow!("AT-SPI Text rejected selection"));
+        }
+        for _ in 0..10 {
+            if text.get_selection(0).await? == (start, end) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(anyhow!("selection verification failed"))
+    })
+    .await
+    .context("AT-SPI text selection exceeded its 5-second deadline")?
 }
 
 pub async fn set_element_value(object_ref_id: &str, value: &str) -> Result<ValueSetInvocation> {
-    let conn = connect().await?;
     let object_ref = object_ref_from_id(object_ref_id)?;
-    let proxy = open_accessible(&conn, &object_ref)
-        .await
-        .with_context(|| format!("failed to open AT-SPI object {object_ref_id}"))?;
-    let proxies = proxy.proxies().await?;
-    set_element_value_with_proxies(&proxy, &proxies, value).await
+    timeout(ACTION_QUERY_TIMEOUT, async {
+        let conn = connect().await?;
+        let proxy = open_accessible(&conn, &object_ref)
+            .await
+            .with_context(|| format!("failed to open AT-SPI object {object_ref_id}"))?;
+        let proxies = proxy.proxies().await?;
+        set_element_value_with_proxies(&proxy, &proxies, value).await
+    })
+    .await
+    .context("AT-SPI set_element_value exceeded its 5-second deadline")?
 }
 
 async fn set_element_value_with_proxies(
@@ -2016,8 +2067,9 @@ async fn verify_inserted_text(
 
 async fn connect() -> Result<AccessibilityConnection> {
     hydrate_session_bus_env();
-    AccessibilityConnection::new()
+    timeout(CONNECT_TIMEOUT, AccessibilityConnection::new())
         .await
+        .context("connecting to AT-SPI bus timed out")?
         .context("failed to connect to AT-SPI bus")
 }
 
@@ -2232,15 +2284,19 @@ async fn read_app_summary(
     proxy: &AccessibleProxy<'_>,
     object_ref: &ObjectRefOwned,
     dbus: Option<&DBusProxy<'_>>,
-) -> AccessibleAppSummary {
-    AccessibleAppSummary {
-        object_ref: object_ref_id(object_ref),
-        name: optional_string(proxy.name().await.ok()),
-        pid: object_ref_pid(dbus, object_ref).await,
-        role: role_name(proxy).await,
-        child_count: proxy.child_count().await.unwrap_or_default(),
-        bounds: bounds(proxy).await,
-    }
+) -> Option<AccessibleAppSummary> {
+    timeout(APP_SUMMARY_TIMEOUT, async {
+        AccessibleAppSummary {
+            object_ref: object_ref_id(object_ref),
+            name: optional_string(proxy.name().await.ok()),
+            pid: object_ref_pid(dbus, object_ref).await,
+            role: role_name(proxy).await,
+            child_count: proxy.child_count().await.unwrap_or_default(),
+            bounds: bounds(proxy).await,
+        }
+    })
+    .await
+    .ok()
 }
 
 async fn read_node(

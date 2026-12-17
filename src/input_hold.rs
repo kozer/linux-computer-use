@@ -252,6 +252,39 @@ fn ensure_replay_device() -> Result<()> {
     Ok(())
 }
 
+fn replay_actions<F>(actions: Vec<ReplayAction>, mut emit: F) -> std::io::Result<()>
+where
+    F: FnMut(&[InputEvent]) -> std::io::Result<()>,
+{
+    let mut first_error: Option<std::io::Error> = None;
+    for action in actions {
+        let is_release = matches!(action, ReplayAction::Key { value: 0, .. });
+        // Once an emit fails, skip remaining presses/motion but still emit
+        // remaining release actions best-effort so no key/button stays stuck down.
+        if first_error.is_some() && !is_release {
+            continue;
+        }
+        let batch: Vec<InputEvent> = match action {
+            ReplayAction::Key { code, value } => {
+                vec![InputEvent::new_now(EV_KEY, code, value)]
+            }
+            ReplayAction::Rel(deltas) => deltas
+                .into_iter()
+                .map(|(code, value)| InputEvent::new_now(EV_REL, code, value))
+                .collect(),
+        };
+        if let Err(error) = emit(&batch) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn replay(events: &[RawEvent]) {
     let actions = plan_replay(events);
     if actions.is_empty() {
@@ -263,20 +296,8 @@ fn replay(events: &[RawEvent]) {
     let Some(device) = slot.as_mut() else {
         return;
     };
-    for action in actions {
-        let batch: Vec<InputEvent> = match action {
-            ReplayAction::Key { code, value } => {
-                vec![InputEvent::new_now(EV_KEY, code, value)]
-            }
-            ReplayAction::Rel(deltas) => deltas
-                .into_iter()
-                .map(|(code, value)| InputEvent::new_now(EV_REL, code, value))
-                .collect(),
-        };
-        if let Err(error) = device.emit(&batch) {
-            eprintln!("computer-use-linux: input replay failed: {error}");
-            return;
-        }
+    if let Err(error) = replay_actions(actions, |batch| device.emit(batch)) {
+        eprintln!("computer-use-linux: input replay failed: {error}");
     }
 }
 
@@ -426,6 +447,9 @@ fn drain_until(
             expired.store(true, Ordering::SeqCst);
             break;
         }
+        if devices.is_empty() {
+            break;
+        }
         let mut fds: Vec<libc::pollfd> = devices
             .iter()
             .map(|device| libc::pollfd {
@@ -435,15 +459,34 @@ fn drain_until(
             })
             .collect();
         // SAFETY: `fds` is a valid array of `fds.len()` pollfd entries.
-        unsafe {
+        let ready = unsafe {
             libc::poll(
                 fds.as_mut_ptr(),
                 fds.len() as libc::nfds_t,
                 POLL_INTERVAL_MS,
             )
         };
-        for device in &mut devices {
-            drain(device, &mut events);
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut faulted = Vec::new();
+        for (idx, pfd) in fds.iter().enumerate() {
+            if pfd.revents & libc::POLLIN != 0 {
+                drain(&mut devices[idx], &mut events);
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                faulted.push(idx);
+            }
+        }
+        for idx in faulted.into_iter().rev() {
+            let mut dev = devices.swap_remove(idx);
+            let _ = dev.ungrab();
         }
     }
     for device in &mut devices {
@@ -779,6 +822,44 @@ mod tests {
         assert_eq!(
             actions,
             vec![ReplayAction::Rel(vec![(wheel, -2), (hi, -240)])]
+        );
+    }
+
+    #[test]
+    fn replay_actions_emits_remaining_releases_after_emit_error() {
+        let actions = vec![
+            ReplayAction::Key { code: 42, value: 1 },
+            ReplayAction::Key { code: 30, value: 1 },
+            ReplayAction::Rel(vec![(REL_X, 5)]),
+            ReplayAction::Key { code: 30, value: 0 },
+            ReplayAction::Key { code: 42, value: 0 },
+        ];
+        let mut emitted: Vec<(u16, u16, i32)> = Vec::new();
+        let mut call = 0usize;
+        let err = replay_actions(actions, |batch| {
+            call += 1;
+            for ev in batch {
+                emitted.push((ev.event_type().0, ev.code(), ev.value()));
+            }
+            if call == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated emit failure",
+                ));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        // Must skip Rel after failure, but STILL emit both trailing releases (30 up, 42 up).
+        assert_eq!(
+            emitted,
+            vec![
+                (EV_KEY, 42, 1),
+                (EV_KEY, 30, 1),
+                (EV_KEY, 30, 0),
+                (EV_KEY, 42, 0),
+            ]
         );
     }
 }

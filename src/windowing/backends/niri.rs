@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -388,6 +389,41 @@ fn socket_request(request: &str) -> Result<String> {
     socket_request_at(&niri_socket_path()?, request)
 }
 
+fn verify_socket_peer_owner(stream: &UnixStream, path: &Path) -> Result<()> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid initialized buffers for getsockopt(SO_PEERCRED).
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        bail!(
+            "failed to verify peer credentials for niri IPC socket {}",
+            path.display()
+        );
+    }
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid != expected_uid {
+        bail!(
+            "refusing niri IPC socket {} owned by peer uid {} (expected {})",
+            path.display(),
+            cred.uid,
+            expected_uid
+        );
+    }
+    Ok(())
+}
+
 fn socket_request_at(path: &Path, request: &str) -> Result<String> {
     let mut stream = UnixStream::connect(path).with_context(|| {
         format!(
@@ -395,6 +431,7 @@ fn socket_request_at(path: &Path, request: &str) -> Result<String> {
             path.display()
         )
     })?;
+    verify_socket_peer_owner(&stream, path)?;
     stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT))?;
     stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT))?;
     writeln!(stream, "{request}").context("failed to send the niri IPC request")?;
@@ -459,7 +496,7 @@ fn niri_socket_path() -> Result<PathBuf> {
         let path = PathBuf::from(value);
         if !is_socket(&path) {
             bail!(
-                "NIRI_SOCKET does not identify a Unix socket: {}",
+                "NIRI_SOCKET does not identify a user-owned Unix socket: {}",
                 path.display()
             );
         }
@@ -499,8 +536,9 @@ fn infer_niri_socket_path(runtime: &Path, display: &str) -> Result<PathBuf> {
 }
 
 fn is_socket(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|metadata| metadata.file_type().is_socket())
+    let expected_uid = unsafe { libc::geteuid() };
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_socket() && metadata.uid() == expected_uid)
         .unwrap_or(false)
 }
 
@@ -1414,5 +1452,17 @@ mod tests {
             let outputs: Value = serde_json::from_str(outputs).unwrap();
             assert!(parse_monitor_layout(&outputs).is_none(), "{outputs}");
         }
+    }
+
+    #[test]
+    fn is_socket_rejects_symlink_to_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = TempDir::new("niri-symlink-check");
+        let real = dir.0.join("real.sock");
+        let _listener = UnixListener::bind(&real).unwrap();
+        let link = dir.0.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_socket(&real));
+        assert!(!is_socket(&link));
     }
 }
